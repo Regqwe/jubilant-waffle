@@ -1,0 +1,376 @@
+/* ZeroNoise universal site-agnostic Level-3 browser agent (Trusted-Types safe, same-origin bridge) */
+(() => {
+  "use strict";
+  if (window.__ZERONOISE_AGENT_ACTIVE__) return;
+  window.__ZERONOISE_AGENT_ACTIVE__ = true;
+
+  const scriptEl = document.querySelector('script[data-zn-agent="1"]');
+  if (!scriptEl) return;
+
+  const BRIDGE_PREFIX = scriptEl.getAttribute("data-zn-prefix") || "/.__zeronoise__";
+  const BRIDGE_TOKEN = scriptEl.getAttribute("data-zn-token") || "";
+  if (!BRIDGE_TOKEN) return;
+
+  const preblockedUrls = new Set();
+  const rawPreblocked = scriptEl.getAttribute("data-zn-preblocked");
+  if (rawPreblocked) {
+    try {
+      const parsed = JSON.parse(rawPreblocked);
+      if (Array.isArray(parsed)) {
+        for (const u of parsed) {
+          if (typeof u === "string" && u) preblockedUrls.add(u);
+        }
+      }
+    } catch {}
+  }
+
+  const SEMANTIC_CARD_SELECTOR = 'article,[role="article"],aside,.card,.post,.feed-item';
+  const MAX_BATCH = 40;
+  const MIN_IMMEDIATE_FLUSH = 20;
+  const DEBOUNCE_MS = 1200;
+  const hostDomain = (location.hostname || "").replace(/^www\./i, "").toLowerCase();
+
+  const pendingQueue = [];
+  const inFlightKeys = new Set();
+  const cardRegistry = new WeakMap();
+  let batchTimer = null;
+  let hiddenCount = 0;
+  let revealAll = false;
+  let lastFeedbackVectorId = null;
+
+  function ensurePill() {
+    let pill = document.getElementById("zn-status-pill");
+    if (pill || !document.body) return pill;
+    pill = document.createElement("div");
+    pill.id = "zn-status-pill";
+    pill.className = "zn-pill";
+
+    const label = document.createElement("span");
+    label.id = "zn-pill-count";
+    pill.appendChild(label);
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "zn-btn";
+    toggleBtn.textContent = "Показать";
+    toggleBtn.addEventListener("click", () => {
+      revealAll = !revealAll;
+      document.body.classList.toggle("zn-reveal-hidden", revealAll);
+      toggleBtn.textContent = revealAll ? "Скрыть" : "Показать";
+    });
+    pill.appendChild(toggleBtn);
+
+    const undoBtn = document.createElement("button");
+    undoBtn.type = "button";
+    undoBtn.id = "zn-pill-undo";
+    undoBtn.className = "zn-btn";
+    undoBtn.textContent = "Отменить";
+    undoBtn.style.display = "none";
+    undoBtn.addEventListener("click", async () => {
+      if (lastFeedbackVectorId === null) return;
+      const vid = lastFeedbackVectorId;
+      lastFeedbackVectorId = null;
+      undoBtn.style.display = "none";
+      try {
+        await bridgePost("/undo", { vector_id: vid });
+      } catch {}
+    });
+    pill.appendChild(undoBtn);
+
+    document.body.appendChild(pill);
+    return pill;
+  }
+
+  function updatePill() {
+    const pill = ensurePill();
+    if (!pill) return;
+    const countEl = document.getElementById("zn-pill-count");
+    const undoBtn = document.getElementById("zn-pill-undo");
+    if (countEl) {
+      countEl.textContent = `ZeroNoise: скрыто ${hiddenCount}`;
+    }
+    if (undoBtn) {
+      undoBtn.style.display = lastFeedbackVectorId !== null ? "inline-block" : "none";
+    }
+    pill.classList.toggle("zn-visible", hiddenCount > 0 || lastFeedbackVectorId !== null);
+  }
+
+  async function bridgePost(subPath, bodyObj) {
+    const resp = await fetch(`${BRIDGE_PREFIX}${subPath}`, {
+      method: "POST",
+      credentials: "omit",
+      headers: {
+        "Content-Type": "application/json",
+        "X-ZN-Bridge-Token": BRIDGE_TOKEN,
+      },
+      body: JSON.stringify(bodyObj),
+    });
+    if (!resp.ok) throw new Error(`Bridge HTTP ${resp.status}`);
+    return await resp.json();
+  }
+
+  function isMainReadingBlock(el) {
+    if (el.tagName !== "ARTICLE" && el.getAttribute("role") !== "article") return false;
+    const allArticles = document.querySelectorAll('article,[role="article"]');
+    if (allArticles.length <= 1) return true;
+    const rect = el.getBoundingClientRect();
+    if (rect.height > window.innerHeight * 0.85 && (el.innerText || "").length > 1800) {
+      return true;
+    }
+    return false;
+  }
+
+  function looksLikeRepeatingCard(el) {
+    if (!(el instanceof HTMLElement)) return false;
+    if (el.matches("nav,header,footer,form,script,style")) return false;
+    const txt = (el.textContent || "").trim().replace(/\s+/g, " ");
+    if (txt.length < 8 || txt.length > 800) return false;
+    return Boolean(el.querySelector("a[href]"));
+  }
+
+  function collectRepeatingSiblings(root) {
+    const found = [];
+    const containers = root.querySelectorAll("main, [role='main'], section, ul, ol, div");
+    for (const box of containers) {
+      const children = Array.from(box.children);
+      if (children.length < 3 || children.length > 80) continue;
+      const byTag = new Map();
+      for (const ch of children) {
+        if (!(ch instanceof HTMLElement)) continue;
+        byTag.set(ch.tagName, (byTag.get(ch.tagName) || 0) + 1);
+      }
+      for (const [tagName, count] of byTag.entries()) {
+        if (count < 3) continue;
+        const matched = children.filter((c) => c.tagName === tagName && looksLikeRepeatingCard(c));
+        if (matched.length >= 3) {
+          for (const item of matched) found.push(item);
+        }
+      }
+    }
+    return found;
+  }
+
+  function extractCardInfo(el) {
+    if (!(el instanceof HTMLElement)) return null;
+    if (el.id === "zn-status-pill" || el.closest("#zn-status-pill")) return null;
+    if (isMainReadingBlock(el)) return null;
+
+    const titleNode =
+      el.querySelector("h1, h2, h3, h4, [role='heading'], a[href]");
+    const rawTitle = (titleNode ? titleNode.textContent : el.textContent || "").trim().replace(/\s+/g, " ");
+    if (!rawTitle || rawTitle.length < 4) return null;
+
+    const linkNode = el.querySelector("a[href]");
+    const rawUrl = linkNode ? linkNode.href || "" : location.href;
+
+    const fullText = (el.textContent || "").trim().replace(/\s+/g, " ");
+    const snippet = fullText === rawTitle ? "" : fullText.slice(0, 240);
+    const key = `${rawUrl}|${rawTitle.slice(0, 120)}`;
+    return {
+      key,
+      title: rawTitle.slice(0, 300),
+      url: rawUrl,
+      snippet,
+    };
+  }
+
+  function attachHoverControls(el, info) {
+    const existing = el.querySelector(":scope > .zn-hover-bar");
+    if (existing) {
+      existing.dataset.znTitle = info.title;
+      existing.dataset.znUrl = info.url;
+      return;
+    }
+    el.classList.add("zn-card-host");
+    const bar = document.createElement("div");
+    bar.className = "zn-hover-bar";
+    bar.dataset.znTitle = info.title;
+    bar.dataset.znUrl = info.url;
+
+    const btnNoise = document.createElement("button");
+    btnNoise.type = "button";
+    btnNoise.className = "zn-btn zn-btn-noise";
+    btnNoise.textContent = "Шум";
+    btnNoise.addEventListener("click", async (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!el.classList.contains("zn-hidden")) {
+        el.classList.add("zn-hidden");
+        hiddenCount += 1;
+      }
+      try {
+        const res = await bridgePost("/feedback", {
+          text: bar.dataset.znTitle || info.title,
+          domain: hostDomain,
+          desired_action: "BLOCK",
+        });
+        if (typeof res.vector_id === "number") {
+          lastFeedbackVectorId = res.vector_id;
+        }
+      } catch {}
+      updatePill();
+    });
+
+    const btnUseful = document.createElement("button");
+    btnUseful.type = "button";
+    btnUseful.className = "zn-btn zn-btn-useful";
+    btnUseful.textContent = "Полезно";
+    btnUseful.addEventListener("click", async (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (el.classList.contains("zn-hidden")) {
+        el.classList.remove("zn-hidden");
+        hiddenCount = Math.max(0, hiddenCount - 1);
+      }
+      try {
+        const res = await bridgePost("/feedback", {
+          text: bar.dataset.znTitle || info.title,
+          domain: hostDomain,
+          desired_action: "ALLOW",
+        });
+        if (typeof res.vector_id === "number") {
+          lastFeedbackVectorId = res.vector_id;
+        }
+      } catch {}
+      updatePill();
+    });
+
+    bar.appendChild(btnNoise);
+    bar.appendChild(btnUseful);
+    el.appendChild(bar);
+  }
+
+  function applyVerdict(el, verdict) {
+    el.classList.remove("zn-pending");
+    const wasHidden = el.classList.contains("zn-hidden");
+    if (verdict === "BLOCK") {
+      if (!wasHidden) {
+        el.classList.add("zn-hidden");
+        hiddenCount += 1;
+        updatePill();
+      }
+    } else if (wasHidden) {
+      el.classList.remove("zn-hidden");
+      hiddenCount = Math.max(0, hiddenCount - 1);
+      updatePill();
+    }
+  }
+
+  async function flushBatch() {
+    batchTimer = null;
+    if (!pendingQueue.length) return;
+    const chunk = pendingQueue.splice(0, MAX_BATCH);
+    if (pendingQueue.length) {
+      batchTimer = setTimeout(flushBatch, 20);
+    }
+
+    const itemsPayload = [];
+    const byId = new Map();
+    chunk.forEach((entry, idx) => {
+      const reqId = `dom_${Date.now()}_${idx}`;
+      byId.set(reqId, entry);
+      itemsPayload.push({
+        id: reqId,
+        source: "dom",
+        app_or_domain: hostDomain,
+        url: entry.info.url,
+        title: entry.info.title,
+        snippet: entry.info.snippet,
+      });
+    });
+
+    try {
+      const data = await bridgePost("/classify", { items: itemsPayload });
+      const results = Array.isArray(data.results) ? data.results : [];
+      for (const dec of results) {
+        const entry = byId.get(dec.id);
+        if (!entry) continue;
+        inFlightKeys.delete(entry.info.key);
+        if (entry.el.dataset.znKey === entry.info.key) {
+          applyVerdict(entry.el, dec.verdict);
+        }
+      }
+    } catch {
+      for (const entry of chunk) {
+        inFlightKeys.delete(entry.info.key);
+        entry.el.classList.remove("zn-pending");
+      }
+    }
+  }
+
+  function scheduleCard(el) {
+    const info = extractCardInfo(el);
+    if (!info) return;
+    if (el.dataset.znKey === info.key && cardRegistry.has(el)) return;
+
+    if (el.dataset.znKey && el.dataset.znKey !== info.key && el.classList.contains("zn-hidden")) {
+      el.classList.remove("zn-hidden");
+      hiddenCount = Math.max(0, hiddenCount - 1);
+      updatePill();
+    }
+
+    el.dataset.znKey = info.key;
+    cardRegistry.set(el, info);
+    attachHoverControls(el, info);
+
+    if (info.url && preblockedUrls.has(info.url)) {
+      applyVerdict(el, "BLOCK");
+      return;
+    }
+
+    if (inFlightKeys.has(info.key)) return;
+    inFlightKeys.add(info.key);
+    el.classList.add("zn-pending");
+    pendingQueue.push({ el, info });
+    if (pendingQueue.length >= MIN_IMMEDIATE_FLUSH) {
+      if (batchTimer) clearTimeout(batchTimer);
+      flushBatch();
+    } else if (!batchTimer) {
+      batchTimer = setTimeout(flushBatch, DEBOUNCE_MS);
+    }
+  }
+
+  function scanRoot(root) {
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    if (root instanceof HTMLElement && root.matches(SEMANTIC_CARD_SELECTOR)) {
+      scheduleCard(root);
+    }
+    for (const node of root.querySelectorAll(SEMANTIC_CARD_SELECTOR)) {
+      scheduleCard(node);
+    }
+    for (const node of collectRepeatingSiblings(root)) {
+      scheduleCard(node);
+    }
+  }
+
+  function start() {
+    ensurePill();
+    scanRoot(document.body || document.documentElement);
+
+    const observer = new MutationObserver((mutations) => {
+      for (const mut of mutations) {
+        for (const added of mut.addedNodes) {
+          if (added instanceof HTMLElement) {
+            scanRoot(added);
+          }
+        }
+      }
+    });
+
+    if (document.documentElement) {
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+    }
+    window.addEventListener("popstate", () => {
+      setTimeout(() => scanRoot(document.body || document.documentElement), 120);
+    });
+    window.addEventListener("hashchange", () => {
+      setTimeout(() => scanRoot(document.body || document.documentElement), 120);
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start, { once: true });
+  } else {
+    start();
+  }
+})();

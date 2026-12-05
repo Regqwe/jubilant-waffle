@@ -1,0 +1,1176 @@
+"""Strictly typed Win32 ctypes helpers, premultiplied layered window drawing, WinEventHook, and CoreWorkerClient."""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+from ctypes import wintypes
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import struct
+import sys
+import threading
+import time
+from typing import Any, Callable
+import zlib
+
+import httpx
+
+from zeronoise.adapters.dpapi_secrets import SecretManager, WindowsDpapiBackend
+from zeronoise.config import ConfigManager, EnvOverrides
+from zeronoise.core.domain.models import ActiveWindowContext, BBox
+
+
+# Win32 Constants
+WS_POPUP = 0x80000000
+WS_VISIBLE = 0x10000000
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_LAYERED = 0x00080000
+WS_EX_NOACTIVATE = 0x08000000
+
+WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
+WM_QUIT = 0x0012
+WM_SETCURSOR = 0x0020
+WM_NCHITTEST = 0x0084
+WM_KEYDOWN = 0x0100
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
+WM_MOUSEWHEEL = 0x020A
+WM_MOUSELEAVE = 0x02A3
+WM_HOTKEY = 0x0312
+VK_MENU = 0x12
+VK_ESCAPE = 0x1B
+WH_MOUSE_LL = 14
+ERROR_ALREADY_EXISTS = 183
+IDC_CROSS = 32515
+HTTRANSPARENT = -1
+HTCLIENT = 1
+TME_LEAVE = 0x00000002
+DT_LEFT = 0x00000000
+DT_CENTER = 0x00000001
+DT_VCENTER = 0x00000004
+DT_SINGLELINE = 0x00000020
+DT_NOPREFIX = 0x00000800
+DT_END_ELLIPSIS = 0x00008000
+TRANSPARENT_BK = 1
+
+SW_HIDE = 0
+SW_SHOWNOACTIVATE = 4
+SW_SHOW = 5
+SW_MINIMIZE = 6
+SW_RESTORE = 9
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+HWND_TOPMOST = -1
+
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+SPI_GETWORKAREA = 0x0030
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+ULW_ALPHA = 0x00000002
+AC_SRC_OVER = 0x00
+AC_SRC_ALPHA = 0x01
+DWMWA_CLOAKED = 14
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+
+EVENT_SYSTEM_FOREGROUND = 0x0003
+EVENT_SYSTEM_MINIMIZESTART = 0x0016
+EVENT_SYSTEM_MINIMIZEEND = 0x0017
+EVENT_OBJECT_DESTROY = 0x8001
+EVENT_OBJECT_LOCATIONCHANGE = 0x800B
+EVENT_OBJECT_NAMECHANGE = 0x800C
+WINEVENT_OUTOFCONTEXT = 0x0000
+WINEVENT_SKIPOWNPROCESS = 0x0002
+
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PW_RENDERFULLCONTENT = 0x00000002
+
+
+LRESULT = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+WINEVENTPROC = ctypes.WINFUNCTYPE(
+    None,
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.HWND,
+    wintypes.LONG,
+    wintypes.LONG,
+    wintypes.DWORD,
+    wintypes.DWORD,
+)
+
+
+class POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("pt", POINT),
+        ("mouseData", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
+
+class SIZE(ctypes.Structure):
+    _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
+
+
+class BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [
+        ("BlendOp", ctypes.c_ubyte),
+        ("BlendFlags", ctypes.c_ubyte),
+        ("SourceConstantAlpha", ctypes.c_ubyte),
+        ("AlphaFormat", ctypes.c_ubyte),
+    ]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HANDLE),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HANDLE),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HANDLE),
+    ]
+
+
+class MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("message", wintypes.UINT),
+        ("wParam", wintypes.WPARAM),
+        ("lParam", wintypes.LPARAM),
+        ("time", wintypes.DWORD),
+        ("pt", POINT),
+    ]
+
+
+class TRACKMOUSEEVENT(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("hwndTrack", wintypes.HWND),
+        ("dwHoverTime", wintypes.DWORD),
+    ]
+
+
+def _setup_win32():
+    if sys.platform != "win32":
+        return None, None, None, None
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    g32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
+    except OSError:
+        dwm = None
+
+    k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    k32.GetModuleHandleW.restype = wintypes.HINSTANCE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.GetLastError.argtypes = []
+    k32.GetLastError.restype = wintypes.DWORD
+
+    u32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+    u32.RegisterClassExW.restype = wintypes.ATOM
+    u32.CreateWindowExW.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        wintypes.HMENU,
+        wintypes.HINSTANCE,
+        wintypes.LPVOID,
+    ]
+    u32.CreateWindowExW.restype = wintypes.HWND
+    u32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u32.DefWindowProcW.restype = LRESULT
+    u32.DestroyWindow.argtypes = [wintypes.HWND]
+    u32.DestroyWindow.restype = wintypes.BOOL
+    u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.ShowWindow.restype = wintypes.BOOL
+    u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u32.PostMessageW.restype = wintypes.BOOL
+    u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    u32.SetForegroundWindow.restype = wintypes.BOOL
+    u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    u32.GetAsyncKeyState.restype = ctypes.c_short
+    u32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+    u32.SetWindowsHookExW.restype = wintypes.HANDLE
+    u32.UnhookWindowsHookEx.argtypes = [wintypes.HANDLE]
+    u32.UnhookWindowsHookEx.restype = wintypes.BOOL
+    u32.CallNextHookEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+    u32.CallNextHookEx.restype = LRESULT
+    u32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    u32.SetWindowPos.restype = wintypes.BOOL
+    u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+    u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+    u32.UpdateLayeredWindow.argtypes = [
+        wintypes.HWND,
+        wintypes.HDC,
+        ctypes.POINTER(POINT),
+        ctypes.POINTER(SIZE),
+        wintypes.HDC,
+        ctypes.POINTER(POINT),
+        wintypes.COLORREF,
+        ctypes.POINTER(BLENDFUNCTION),
+        wintypes.DWORD,
+    ]
+    u32.UpdateLayeredWindow.restype = wintypes.BOOL
+    u32.GetDC.argtypes = [wintypes.HWND]
+    u32.GetDC.restype = wintypes.HDC
+    u32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    u32.ReleaseDC.restype = ctypes.c_int
+    u32.GetForegroundWindow.argtypes = []
+    u32.GetForegroundWindow.restype = wintypes.HWND
+    u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    u32.GetWindowRect.restype = wintypes.BOOL
+    u32.IsWindowVisible.argtypes = [wintypes.HWND]
+    u32.IsWindowVisible.restype = wintypes.BOOL
+    u32.IsIconic.argtypes = [wintypes.HWND]
+    u32.IsIconic.restype = wintypes.BOOL
+    u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    u32.GetWindowTextLengthW.restype = ctypes.c_int
+    u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u32.GetWindowTextW.restype = ctypes.c_int
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+    u32.SystemParametersInfoW.restype = wintypes.BOOL
+    u32.SetWinEventHook.argtypes = [
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HMODULE,
+        WINEVENTPROC,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    u32.SetWinEventHook.restype = wintypes.HANDLE
+    u32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+    u32.UnhookWinEvent.restype = wintypes.BOOL
+    u32.GetMessageW.argtypes = [ctypes.POINTER(MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    u32.GetMessageW.restype = wintypes.BOOL
+    u32.TranslateMessage.argtypes = [ctypes.POINTER(MSG)]
+    u32.TranslateMessage.restype = wintypes.BOOL
+    u32.DispatchMessageW.argtypes = [ctypes.POINTER(MSG)]
+    u32.DispatchMessageW.restype = LRESULT
+    u32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u32.PostThreadMessageW.restype = wintypes.BOOL
+    u32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+    u32.RegisterHotKey.restype = wintypes.BOOL
+    u32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.UnregisterHotKey.restype = wintypes.BOOL
+    u32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    u32.PrintWindow.restype = wintypes.BOOL
+    u32.TrackMouseEvent.argtypes = [ctypes.POINTER(TRACKMOUSEEVENT)]
+    u32.TrackMouseEvent.restype = wintypes.BOOL
+    u32.SetCapture.argtypes = [wintypes.HWND]
+    u32.SetCapture.restype = wintypes.HWND
+    u32.ReleaseCapture.argtypes = []
+    u32.ReleaseCapture.restype = wintypes.BOOL
+    u32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+    u32.GetCursorPos.restype = wintypes.BOOL
+    u32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    u32.EnumWindows.restype = wintypes.BOOL
+    u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    u32.GetSystemMetrics.restype = ctypes.c_int
+    u32.LoadCursorW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+    u32.LoadCursorW.restype = wintypes.HANDLE
+    u32.SetCursor.argtypes = [wintypes.HANDLE]
+    u32.SetCursor.restype = wintypes.HANDLE
+    u32.DrawTextW.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.RECT), wintypes.UINT]
+    u32.DrawTextW.restype = ctypes.c_int
+
+    if hasattr(u32, "SetProcessDpiAwarenessContext"):
+        u32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        u32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+
+    g32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    g32.CreateCompatibleDC.restype = wintypes.HDC
+    g32.DeleteDC.argtypes = [wintypes.HDC]
+    g32.DeleteDC.restype = wintypes.BOOL
+    g32.CreateDIBSection.argtypes = [
+        wintypes.HDC,
+        ctypes.POINTER(BITMAPINFO),
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.HANDLE,
+        wintypes.DWORD,
+    ]
+    g32.CreateDIBSection.restype = wintypes.HBITMAP
+    g32.SelectObject.argtypes = [wintypes.HDC, wintypes.HANDLE]
+    g32.SelectObject.restype = wintypes.HANDLE
+    g32.DeleteObject.argtypes = [wintypes.HANDLE]
+    g32.DeleteObject.restype = wintypes.BOOL
+    g32.CreateFontW.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+    ]
+    g32.CreateFontW.restype = wintypes.HANDLE
+    g32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+    g32.SetTextColor.restype = wintypes.COLORREF
+    g32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    g32.SetBkMode.restype = ctypes.c_int
+    g32.GetDIBits.argtypes = [
+        wintypes.HDC,
+        wintypes.HBITMAP,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.c_void_p,
+        ctypes.POINTER(BITMAPINFO),
+        wintypes.UINT,
+    ]
+    g32.GetDIBits.restype = ctypes.c_int
+
+    if dwm is not None:
+        dwm.DwmSetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwm.DwmSetWindowAttribute.restype = ctypes.c_long
+        dwm.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwm.DwmGetWindowAttribute.restype = ctypes.c_long
+
+    return u32, g32, k32, dwm
+
+
+USER32, GDI32, KERNEL32, DWMAPI = _setup_win32()
+
+
+def enable_per_monitor_dpi_v2() -> bool:
+    if USER32 is None or not hasattr(USER32, "SetProcessDpiAwarenessContext"):
+        return False
+    # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)(-4)
+    ctx = ctypes.c_void_p(ctypes.c_ssize_t(-4).value)
+    return bool(USER32.SetProcessDpiAwarenessContext(ctx))
+
+
+def acquire_single_instance_mutex(name: str = "Local\\ZeroNoiseAppSingletonV1") -> tuple[bool, int]:
+    """Creates a named Windows Mutex; returns (acquired_primary, handle)."""
+    if KERNEL32 is None:
+        return True, 0
+    handle = int(KERNEL32.CreateMutexW(None, False, name) or 0)
+    if not handle:
+        return True, 0
+    already = int(KERNEL32.GetLastError() or 0) == ERROR_ALREADY_EXISTS
+    if already:
+        KERNEL32.CloseHandle(wintypes.HANDLE(handle))
+        return False, 0
+    return True, handle
+
+
+def release_single_instance_mutex(handle: int) -> None:
+    if KERNEL32 is not None and handle:
+        KERNEL32.CloseHandle(wintypes.HANDLE(handle))
+
+
+def is_key_down(vk_code: int) -> bool:
+    if USER32 is None:
+        return False
+    return bool(int(USER32.GetAsyncKeyState(int(vk_code))) & 0x8000)
+
+
+def find_window_by_title_substring(
+    needle: str,
+    *,
+    exclude_pid: int | None = None,
+    include_minimized: bool = True,
+    process_name: str | None = None,
+) -> int:
+    if USER32 is None or not needle:
+        return 0
+    target = needle.lower()
+    want_proc = (process_name or "").strip().lower()
+    found: list[int] = []
+
+    def _cb(hwnd_raw, _lp) -> bool:
+        hwnd = int(hwnd_raw or 0)
+        if not hwnd or not USER32.IsWindowVisible(wintypes.HWND(hwnd)):
+            return True
+        if not include_minimized and USER32.IsIconic(wintypes.HWND(hwnd)):
+            return True
+        pid = wintypes.DWORD(0)
+        USER32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        pid_int = int(pid.value)
+        if exclude_pid is not None and pid_int == exclude_pid:
+            return True
+        if want_proc and get_process_name_for_pid(pid_int).lower() != want_proc:
+            return True
+        title = get_window_title(hwnd)
+        if title and target in title.lower():
+            found.append(hwnd)
+            return False
+        return True
+
+    cb = WNDENUMPROC(_cb)
+    USER32.EnumWindows(cb, 0)
+    return found[0] if found else 0
+
+
+def focus_window(hwnd: int) -> bool:
+    if USER32 is None or not hwnd:
+        return False
+    h = wintypes.HWND(hwnd)
+    if USER32.IsIconic(h):
+        USER32.ShowWindow(h, SW_RESTORE)
+    else:
+        USER32.ShowWindow(h, SW_SHOW)
+    return bool(USER32.SetForegroundWindow(h))
+
+
+def minimize_window(hwnd: int) -> bool:
+    if USER32 is None or not hwnd:
+        return False
+    return bool(USER32.ShowWindow(wintypes.HWND(hwnd), SW_MINIMIZE))
+
+
+def close_window_gracefully(hwnd: int) -> bool:
+    if USER32 is None or not hwnd:
+        return False
+    return bool(USER32.PostMessageW(wintypes.HWND(hwnd), WM_CLOSE, 0, 0))
+
+
+def set_exclude_from_capture(hwnd: int) -> bool:
+    if USER32 is None or not hwnd:
+        return False
+    return bool(USER32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE))
+
+
+def set_window_dark_mode(hwnd: int) -> bool:
+    if DWMAPI is None or not hwnd:
+        return False
+    val = ctypes.c_int(1)
+    hr = DWMAPI.DwmSetWindowAttribute(
+        wintypes.HWND(hwnd),
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        ctypes.byref(val),
+        ctypes.sizeof(val),
+    )
+    return hr == 0
+
+
+def get_work_area() -> tuple[int, int, int, int]:
+    if USER32 is None:
+        return 0, 0, 1920, 1040
+    rc = wintypes.RECT()
+    if USER32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rc), 0):
+        return int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
+    return 0, 0, 1920, 1040
+
+
+def get_virtual_screen_rect() -> tuple[int, int, int, int]:
+    if USER32 is None:
+        l, t, r, b = get_work_area()
+        return l, t, max(200, r - l), max(200, b - t)
+    vx = int(USER32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+    vy = int(USER32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+    vw = int(USER32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+    vh = int(USER32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    if vw <= 0 or vh <= 0:
+        l, t, r, b = get_work_area()
+        return l, t, max(200, r - l), max(200, b - t)
+    return vx, vy, vw, vh
+
+
+def is_window_cloaked(hwnd: int) -> bool:
+    if DWMAPI is None or not hwnd:
+        return False
+    cloaked = ctypes.c_int(0)
+    hr = DWMAPI.DwmGetWindowAttribute(
+        wintypes.HWND(hwnd),
+        DWMWA_CLOAKED,
+        ctypes.byref(cloaked),
+        ctypes.sizeof(cloaked),
+    )
+    return hr == 0 and cloaked.value != 0
+
+
+def find_window_at_point(
+    x: int,
+    y: int,
+    *,
+    exclude_pid: int | None = None,
+    exclude_hwnds: set[int] | None = None,
+) -> ActiveWindowContext | None:
+    if USER32 is None:
+        return None
+    excluded = exclude_hwnds or set()
+    matches: list[ActiveWindowContext] = []
+
+    def _enum_cb(hwnd_raw, _lp) -> bool:
+        hwnd = int(hwnd_raw or 0)
+        if not hwnd or hwnd in excluded:
+            return True
+        if not is_window_visible_and_not_minimized(hwnd) or is_window_cloaked(hwnd):
+            return True
+        box = get_window_rect(hwnd)
+        if box is None or box.w <= 20 or box.h <= 20:
+            return True
+        if not (box.x <= x < box.x + box.w and box.y <= y < box.y + box.h):
+            return True
+        pid = wintypes.DWORD(0)
+        USER32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        pid_int = int(pid.value)
+        if exclude_pid is not None and pid_int == exclude_pid:
+            return True
+        title = get_window_title(hwnd)
+        proc = get_process_name_for_pid(pid_int)
+        matches.append(
+            ActiveWindowContext(
+                hwnd=hwnd,
+                pid=pid_int,
+                process_name=proc,
+                title=title,
+                bbox=box,
+            )
+        )
+        return False
+
+    cb = WNDENUMPROC(_enum_cb)
+    USER32.EnumWindows(cb, 0)
+    return matches[0] if matches else None
+
+
+def crop_and_downscale_bgra(
+    src_w: int,
+    src_h: int,
+    src_bgra: bytes,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    *,
+    max_edge: int = 480,
+) -> tuple[int, int, bytes]:
+    """Crops a top-down BGRA buffer and downscales it via nearest-neighbor without external libs."""
+    if src_w <= 0 or src_h <= 0 or not src_bgra:
+        return 1, 1, b"\x00\x00\x00\xff"
+    x0 = max(0, min(src_w - 1, int(x)))
+    y0 = max(0, min(src_h - 1, int(y)))
+    x1 = max(x0 + 1, min(src_w, x0 + max(1, int(w))))
+    y1 = max(y0 + 1, min(src_h, y0 + max(1, int(h))))
+    cw = x1 - x0
+    ch = y1 - y0
+    stride = src_w * 4
+
+    scale = 1.0
+    if max(cw, ch) > max_edge > 0:
+        scale = float(max_edge) / float(max(cw, ch))
+    out_w = max(1, int(round(cw * scale)))
+    out_h = max(1, int(round(ch * scale)))
+
+    if out_w == cw and out_h == ch:
+        rows = [
+            src_bgra[(yy * stride) + (x0 * 4) : (yy * stride) + (x1 * 4)]
+            for yy in range(y0, y1)
+        ]
+        return out_w, out_h, b"".join(rows)
+
+    out = bytearray(out_w * out_h * 4)
+    for dy in range(out_h):
+        sy = min(y1 - 1, y0 + int((dy * ch) / out_h))
+        row_off = sy * stride
+        dst_row_off = dy * out_w * 4
+        for dx in range(out_w):
+            sx = min(x1 - 1, x0 + int((dx * cw) / out_w))
+            s_idx = row_off + sx * 4
+            d_idx = dst_row_off + dx * 4
+            out[d_idx : d_idx + 4] = src_bgra[s_idx : s_idx + 4]
+    return out_w, out_h, bytes(out)
+
+
+def get_window_rect(hwnd: int) -> BBox | None:
+    if USER32 is None or not hwnd:
+        return None
+    rc = wintypes.RECT()
+    if not USER32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rc)):
+        return None
+    return BBox(x=int(rc.left), y=int(rc.top), w=max(0, int(rc.right - rc.left)), h=max(0, int(rc.bottom - rc.top)))
+
+
+def is_window_visible_and_not_minimized(hwnd: int) -> bool:
+    if USER32 is None or not hwnd:
+        return False
+    h = wintypes.HWND(hwnd)
+    return bool(USER32.IsWindowVisible(h)) and not bool(USER32.IsIconic(h))
+
+
+def get_foreground_hwnd() -> int:
+    if USER32 is None:
+        return 0
+    return int(USER32.GetForegroundWindow() or 0)
+
+
+def get_window_title(hwnd: int) -> str:
+    if USER32 is None or not hwnd:
+        return ""
+    h = wintypes.HWND(hwnd)
+    length = int(USER32.GetWindowTextLengthW(h))
+    if length <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(length + 2)
+    USER32.GetWindowTextW(h, buf, len(buf))
+    return buf.value
+
+
+def get_process_name_for_pid(pid: int) -> str:
+    if KERNEL32 is None or pid <= 0:
+        return ""
+    handle = KERNEL32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, wintypes.DWORD(pid))
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(512)
+        buf = ctypes.create_unicode_buffer(512)
+        if KERNEL32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return PureWindowsPath(buf.value).name
+        return ""
+    finally:
+        KERNEL32.CloseHandle(handle)
+
+
+def get_foreground_window_info() -> ActiveWindowContext | None:
+    if USER32 is None:
+        return None
+    hwnd = get_foreground_hwnd()
+    if not hwnd:
+        return None
+    pid = wintypes.DWORD(0)
+    USER32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+    proc = get_process_name_for_pid(int(pid.value))
+    title = get_window_title(hwnd)
+    box = get_window_rect(hwnd)
+    return ActiveWindowContext(
+        hwnd=hwnd,
+        pid=int(pid.value),
+        process_name=proc,
+        title=title,
+        bbox=box,
+    )
+
+
+def parse_hex_rgb(hex_color: str, fallback: tuple[int, int, int] = (56, 189, 248)) -> tuple[int, int, int]:
+    raw = (hex_color or "").strip().lstrip("#")
+    if len(raw) == 6:
+        try:
+            return int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16)
+        except ValueError:
+            pass
+    return fallback
+
+
+def make_premultiplied_panel_bgra(
+    w: int,
+    h: int,
+    *,
+    fill_rgb: tuple[int, int, int],
+    alpha: int,
+    border_rgb: tuple[int, int, int] | None = None,
+    border_px: int = 2,
+) -> bytes:
+    """Creates a top-down premultiplied BGRA buffer with optional crisp perimeter accent."""
+    w = max(1, int(w))
+    h = max(1, int(h))
+    a = max(0, min(255, int(alpha)))
+    r, g, b = fill_rgb
+    fb = bytes(((b * a) // 255, (g * a) // 255, (r * a) // 255, a))
+
+    if border_rgb is None or border_px <= 0:
+        return fb * (w * h)
+
+    br, bg, bb = border_rgb
+    ba = min(255, max(a, 220))
+    bb_px = bytes(((bb * ba) // 255, (bg * ba) // 255, (br * ba) // 255, ba))
+    full_border_row = bb_px * w
+    mid_row = (bb_px * min(border_px, w // 2)) + (fb * max(0, w - 2 * min(border_px, w // 2))) + (bb_px * min(border_px, w // 2))
+
+    rows: list[bytes] = []
+    for y in range(h):
+        if y < border_px or y >= h - border_px:
+            rows.append(full_border_row)
+        else:
+            rows.append(mid_row)
+    return b"".join(rows)
+
+
+def _rasterize_text_alpha(w: int, h: int, text: str, *, font_px: int = 14, pad_x: int = 10, center: bool = False) -> bytes | None:
+    """Rasters white anti-aliased Segoe UI text onto a black DIB and returns per-pixel alpha bytes."""
+    if USER32 is None or GDI32 is None or not text or w <= 8 or h <= 8:
+        return None
+    screen_dc = USER32.GetDC(None)
+    mem_dc = GDI32.CreateCompatibleDC(screen_dc)
+    bmi = BITMAPINFO()
+    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bmi.bmiHeader.biWidth = w
+    bmi.bmiHeader.biHeight = -h
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 32
+    bmi.bmiHeader.biCompression = 0
+    bits_ptr = ctypes.c_void_p()
+    hbmp = GDI32.CreateDIBSection(mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits_ptr), None, 0)
+    if not hbmp or not bits_ptr.value:
+        GDI32.DeleteDC(mem_dc)
+        USER32.ReleaseDC(None, screen_dc)
+        return None
+    old_bmp = GDI32.SelectObject(mem_dc, hbmp)
+    hfont = GDI32.CreateFontW(-int(font_px), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI")
+    old_font = GDI32.SelectObject(mem_dc, hfont) if hfont else None
+    try:
+        ctypes.memset(bits_ptr.value, 0, w * h * 4)
+        GDI32.SetBkMode(mem_dc, TRANSPARENT_BK)
+        GDI32.SetTextColor(mem_dc, 0x00FFFFFF)
+        rc = wintypes.RECT(pad_x, 0, max(pad_x + 4, w - pad_x), h)
+        flags = (DT_CENTER if center else DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
+        USER32.DrawTextW(mem_dc, text, -1, ctypes.byref(rc), flags)
+        raw = ctypes.string_at(bits_ptr.value, w * h * 4)
+        # Extract luminance/red channel (byte 2 of BGRA) cleanly
+        return raw[2::4]
+    finally:
+        if old_font:
+            GDI32.SelectObject(mem_dc, old_font)
+        if hfont:
+            GDI32.DeleteObject(hfont)
+        GDI32.SelectObject(mem_dc, old_bmp)
+        GDI32.DeleteObject(hbmp)
+        GDI32.DeleteDC(mem_dc)
+        USER32.ReleaseDC(None, screen_dc)
+
+
+def render_text_badge_bgra(
+    w: int,
+    h: int,
+    text: str,
+    *,
+    bg_rgb: tuple[int, int, int] = (11, 22, 42),
+    bg_alpha: int = 215,
+    border_rgb: tuple[int, int, int] = (56, 189, 248),
+    text_rgb: tuple[int, int, int] = (240, 249, 255),
+    font_px: int = 14,
+    border_px: int = 2,
+    center: bool = True,
+) -> bytes:
+    """Renders a crisp frosted glass badge with readable text in premultiplied BGRA."""
+    w = max(8, int(w))
+    h = max(8, int(h))
+    buf = bytearray(
+        make_premultiplied_panel_bgra(
+            w,
+            h,
+            fill_rgb=bg_rgb,
+            alpha=bg_alpha,
+            border_rgb=border_rgb,
+            border_px=border_px,
+        )
+    )
+    mask = _rasterize_text_alpha(w, h, text, font_px=font_px, pad_x=10, center=center)
+    if mask is not None and len(mask) == w * h:
+        tr, tg, tb = text_rgb
+        for i, cov in enumerate(mask):
+            if cov == 0:
+                continue
+            off = i * 4
+            a_src = cov / 255.0
+            inv = 1.0 - a_src
+            db, dg, dr, da = buf[off], buf[off + 1], buf[off + 2], buf[off + 3]
+            buf[off] = min(255, int(tb * a_src + db * inv))
+            buf[off + 1] = min(255, int(tg * a_src + dg * inv))
+            buf[off + 2] = min(255, int(tr * a_src + dr * inv))
+            buf[off + 3] = min(255, int(255.0 * a_src + da * inv))
+    return bytes(buf)
+
+
+def make_frosted_glass_mask_bgra(
+    w: int,
+    h: int,
+    *,
+    fill_rgb: tuple[int, int, int] = (14, 26, 48),
+    alpha: int = 107,
+    border_rgb: tuple[int, int, int] = (56, 189, 248),
+    label: str = "",
+) -> bytes:
+    """Creates a translucent frosted glass mask with a subtle top highlight and optional pill label."""
+    w = max(20, int(w))
+    h = max(18, int(h))
+    a = max(25, min(245, int(alpha)))
+    buf = bytearray(
+        make_premultiplied_panel_bgra(
+            w,
+            h,
+            fill_rgb=fill_rgb,
+            alpha=a,
+            border_rgb=border_rgb,
+            border_px=1,
+        )
+    )
+    # Soft frosted top highlight line (y == 1)
+    if h > 6 and w > 6:
+        spec_a = min(230, max(90, a + 45))
+        spec_px = bytes(((255 * spec_a) // 255, (248 * spec_a) // 255, (235 * spec_a) // 255, spec_a))
+        row_off = w * 4 + 4
+        span_len = (w - 2)
+        buf[row_off : row_off + span_len * 4] = spec_px * span_len
+
+    if label and w >= 120 and h >= 26:
+        mask = _rasterize_text_alpha(w, min(h, 30), label, font_px=13, pad_x=10, center=False)
+        if mask is not None:
+            tr, tg, tb = 224, 242, 254
+            for i, cov in enumerate(mask):
+                if cov == 0:
+                    continue
+                off = i * 4
+                a_src = (cov / 255.0) * 0.92
+                inv = 1.0 - a_src
+                db, dg, dr, da = buf[off], buf[off + 1], buf[off + 2], buf[off + 3]
+                buf[off] = min(255, int(tb * a_src + db * inv))
+                buf[off + 1] = min(255, int(tg * a_src + dg * inv))
+                buf[off + 2] = min(255, int(tr * a_src + dr * inv))
+                buf[off + 3] = min(255, int(255.0 * a_src + da * inv))
+    return bytes(buf)
+
+
+def update_layered_window_bgra(hwnd: int, x: int, y: int, w: int, h: int, bgra_bytes: bytes) -> bool:
+    if USER32 is None or GDI32 is None or not hwnd:
+        return False
+    expected = w * h * 4
+    if len(bgra_bytes) != expected:
+        raise ValueError(f"Expected {expected} BGRA bytes, got {len(bgra_bytes)}")
+
+    screen_dc = USER32.GetDC(None)
+    mem_dc = GDI32.CreateCompatibleDC(screen_dc)
+    bmi = BITMAPINFO()
+    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bmi.bmiHeader.biWidth = w
+    bmi.bmiHeader.biHeight = -h  # top-down
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 32
+    bmi.bmiHeader.biCompression = 0
+
+    bits_ptr = ctypes.c_void_p()
+    hbmp = GDI32.CreateDIBSection(mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits_ptr), None, 0)
+    if not hbmp or not bits_ptr.value:
+        GDI32.DeleteDC(mem_dc)
+        USER32.ReleaseDC(None, screen_dc)
+        return False
+
+    old = GDI32.SelectObject(mem_dc, hbmp)
+    try:
+        ctypes.memmove(bits_ptr.value, bgra_bytes, expected)
+        pt_dst = POINT(x, y)
+        sz = SIZE(w, h)
+        pt_src = POINT(0, 0)
+        blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+        return bool(
+            USER32.UpdateLayeredWindow(
+                wintypes.HWND(hwnd),
+                screen_dc,
+                ctypes.byref(pt_dst),
+                ctypes.byref(sz),
+                mem_dc,
+                ctypes.byref(pt_src),
+                0,
+                ctypes.byref(blend),
+                ULW_ALPHA,
+            )
+        )
+    finally:
+        GDI32.SelectObject(mem_dc, old)
+        GDI32.DeleteObject(hbmp)
+        GDI32.DeleteDC(mem_dc)
+        USER32.ReleaseDC(None, screen_dc)
+
+
+def encode_bgra_to_png(w: int, h: int, bgra_bytes: bytes) -> bytes:
+    """Encodes raw top-down BGRA bytes to PNG using stdlib zlib (zero Pillow dependency)."""
+    rows: list[bytes] = []
+    stride = w * 4
+    for y in range(h):
+        row = bgra_bytes[y * stride : (y + 1) * stride]
+        rgba = bytearray(stride + 1)
+        rgba[0] = 0
+        for i in range(0, stride, 4):
+            rgba[i + 1] = row[i + 2]
+            rgba[i + 2] = row[i + 1]
+            rgba[i + 3] = row[i]
+            rgba[i + 4] = 255
+        rows.append(bytes(rgba))
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    idat = zlib.compress(b"".join(rows), level=4)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+def register_window_class(class_name: str, wnd_proc: WNDPROC) -> int:
+    if USER32 is None or KERNEL32 is None:
+        return 0
+    hinst = KERNEL32.GetModuleHandleW(None)
+    wc = WNDCLASSEXW()
+    wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+    wc.lpfnWndProc = wnd_proc
+    wc.hInstance = hinst
+    wc.lpszClassName = class_name
+    atom = USER32.RegisterClassExW(ctypes.byref(wc))
+    return int(atom)
+
+
+class WinEventWatcher:
+    """Runs SetWinEventHook on a dedicated Win32 message thread without polling."""
+
+    def __init__(self, callback: Callable[[int, int], None]) -> None:
+        self._callback = callback
+        self._thread: threading.Thread | None = None
+        self._thread_id: int = 0
+        self._hooks: list[int] = []
+        self._proc_ref: WINEVENTPROC | None = None
+        self._ready = threading.Event()
+
+    def start(self) -> None:
+        if USER32 is None or self._thread is not None:
+            return
+        self._ready.clear()
+        self._thread = threading.Thread(target=self._run, name="ZeroNoiseWinEvent", daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=2.0)
+
+    def _run(self) -> None:
+        assert USER32 is not None and KERNEL32 is not None
+        self._thread_id = int(ctypes.windll.kernel32.GetCurrentThreadId())
+
+        def _handler(_hook, event, hwnd, _id_obj, _id_child, _ev_thread, _ev_ms) -> None:
+            try:
+                self._callback(int(event), int(hwnd or 0))
+            except Exception:
+                pass
+
+        self._proc_ref = WINEVENTPROC(_handler)
+        flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+        for ev_min, ev_max in (
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_NAMECHANGE),
+        ):
+            hk = USER32.SetWinEventHook(ev_min, ev_max, None, self._proc_ref, 0, 0, flags)
+            if hk:
+                self._hooks.append(int(hk))
+
+        self._ready.set()
+        msg = MSG()
+        while USER32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            USER32.TranslateMessage(ctypes.byref(msg))
+            USER32.DispatchMessageW(ctypes.byref(msg))
+
+        for hk in self._hooks:
+            USER32.UnhookWinEvent(wintypes.HANDLE(hk))
+        self._hooks.clear()
+
+    def stop(self) -> None:
+        if USER32 is not None and self._thread_id:
+            USER32.PostThreadMessageW(wintypes.DWORD(self._thread_id), WM_QUIT, 0, 0)
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+
+class CoreWorkerClient:
+    """Shared HTTP + /ws/hub client for native Windows 11 workers reading token via DPAPI."""
+
+    def __init__(
+        self,
+        *,
+        worker_id: str,
+        role: str,
+        topics: list[str] | None = None,
+        env: EnvOverrides | None = None,
+    ) -> None:
+        self.cfg_mgr = ConfigManager(env)
+        rt = self.cfg_mgr.get_runtime()
+        backend = WindowsDpapiBackend(self.cfg_mgr.data_dir)
+        sec = SecretManager(
+            backend,
+            env_engine_keys=self.cfg_mgr.env.effective_engine_keys(),
+            env_api_token=self.cfg_mgr.env.api_token,
+        )
+        self.api_token = sec.get_or_create_api_token()
+        self.base_http = f"http://{rt.host}:{rt.port}"
+        self.base_ws = f"ws://{rt.host}:{rt.port}"
+        self.worker_id = worker_id
+        self.role = role
+        self.topics = topics or ["*"]
+        self._http = httpx.Client(
+            base_url=self.base_http,
+            headers={"X-ZeroNoise-Token": self.api_token},
+            trust_env=False,
+            timeout=5.0,
+        )
+
+    def close(self) -> None:
+        self._http.close()
+
+    def get(self, path: str) -> dict[str, Any]:
+        resp = self._http.get(path)
+        resp.raise_for_status()
+        return dict(resp.json())
+
+    def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        resp = self._http.post(path, json=payload)
+        resp.raise_for_status()
+        return dict(resp.json())
+
+    def put(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        resp = self._http.put(path, json=payload)
+        resp.raise_for_status()
+        return dict(resp.json())
+
+    def classify_fast(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not items:
+            return []
+        res = self.post("/api/classify", {"items": items, "fast_only": True})
+        return list(res.get("results") or [])
+
+    def hub_ws_url(self) -> str:
+        topics_str = ",".join(self.topics)
+        return (
+            f"{self.base_ws}/ws/hub?worker={self.worker_id}&role={self.role}"
+            f"&topics={topics_str}&token={self.api_token}"
+        )
+
+    async def run_ws_loop(
+        self,
+        *,
+        on_event: Callable[[dict[str, Any]], None],
+        stop_event: threading.Event,
+        outgoing_queue: asyncio.Queue[dict[str, Any]] | None = None,
+    ) -> None:
+        import websockets
+
+        url = self.hub_ws_url()
+        while not stop_event.is_set():
+            try:
+                async with websockets.connect(url) as ws:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "heartbeat",
+                                "payload": {"pid": os.getpid(), "metrics": {}},
+                            }
+                        )
+                    )
+                    last_hb = time.monotonic()
+                    while not stop_event.is_set():
+                        if outgoing_queue is not None:
+                            while not outgoing_queue.empty():
+                                msg = outgoing_queue.get_nowait()
+                                await ws.send(json.dumps(msg))
+                        if (time.monotonic() - last_hb) >= 15.0:
+                            last_hb = time.monotonic()
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "heartbeat",
+                                        "payload": {"pid": os.getpid()},
+                                    }
+                                )
+                            )
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=0.4)
+                            data = json.loads(raw)
+                            if isinstance(data, dict):
+                                on_event(data)
+                        except asyncio.TimeoutError:
+                            continue
+            except Exception:
+                await asyncio.sleep(1.5)

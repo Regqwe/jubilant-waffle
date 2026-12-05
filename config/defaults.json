@@ -1,0 +1,273 @@
+{
+  "runtime": {
+    "host": "127.0.0.1",
+    "port": 8765,
+    "openai_base_url": "https://api.openai.com/v1",
+    "allowed_extension_ids": []
+  },
+  "policy": {
+    "mode": "focus",
+    "censorship_mode": "strict_hide",
+    "blocked_categories": [],
+    "allowed_topics": [],
+    "custom_prompt": "",
+    "active_engine": "google",
+    "thresholds": {
+      "semantic_cache": 0.92,
+      "semantic_block": 0.72,
+      "semantic_allow": 0.28,
+      "semantic_min_confidence": 0.70,
+      "distill_min_confidence": 0.85,
+      "cache_ttl_sec": 86400
+    },
+    "domains": {
+      "hard_block_domains": [],
+      "blocked_domains": [],
+      "allowed_domains": [],
+      "blocked_url_patterns": [],
+      "blocked_keywords": []
+    },
+    "engines": {
+      "google": {
+        "provider": "google",
+        "decision_model": "gemini-decision-1",
+        "text_model": "gemini-3.5-flash-lite",
+        "vision_model": "gemini-decision-1",
+        "embed_model": "gemini-embedding-2",
+        "embed_dim": 256,
+        "thinking_level": "MINIMAL",
+        "thinking_budget": 0,
+        "max_concurrency": 4
+      }
+    }
+  },
+  "network": {
+    "enabled": true,
+    "core_url": "http://127.0.0.1:8765",
+    "mode": "system_proxy",
+    "listen_host": "127.0.0.1",
+    "listen_port": 8080,
+    "http3_enabled": false,
+    "strip_alt_svc": true,
+    "virtual_bridge_prefix": "/.__zeronoise__",
+    "bridge_token_ttl_sec": 7200,
+    "inject_enabled": true,
+    "filter_html_on_the_fly": true,
+    "strip_blocked_embeds": true,
+    "sync_filter_timeout_ms": 180,
+    "async_bridge_timeout_ms": 12000,
+    "max_inspect_body_bytes": 12582912,
+    "target_browser_processes": [
+      "chrome.exe",
+      "msedge.exe",
+      "brave.exe",
+      "firefox.exe",
+      "opera.exe",
+      "vivaldi.exe",
+      "browser.exe",
+      "arc.exe",
+      "waterfox.exe",
+      "librewolf.exe",
+      "msedgewebview2.exe"
+    ],
+    "sni_bypass_hosts": [
+      "localhost",
+      "127.0.0.1",
+      "::1",
+      "accounts.google.com",
+      "oauth2.googleapis.com",
+      "login.live.com",
+      "login.microsoftonline.com",
+      "appleid.apple.com",
+      "id.vk.com",
+      "passport.yandex.ru",
+      "gosuslugi.ru",
+      "esia.gosuslugi.ru",
+      "online.sberbank.ru",
+      "tbank.ru",
+      "tinkoff.ru",
+      "alfabank.ru",
+      "vtb.ru",
+      "paypal.com",
+      "stripe.com",
+      "windowsupdate.com",
+      "update.microsoft.com",
+      "ctldl.windowsupdate.com",
+      "ocsp.digicert.com",
+      "github.com",
+      "api.github.com",
+      "pypi.org",
+      "files.pythonhosted.org"
+    ],
+    "inject_skip_hosts": [
+      "localhost",
+      "127.0.0.1",
+      "challenges.cloudflare.com",
+      "recaptcha.net",
+      "hcaptcha.com",
+      "docs.google.com",
+      "mail.google.com",
+      "calendar.google.com"
+    ]
+  },
+  "agent": {
+    "mode": "sleep",
+    "heartbeat_interval_sec": 300,
+    "auto_apply_min_confidence": 0.88,
+    "max_pending_batch": 40,
+    "frame_visible": true,
+    "drawer_open": false,
+    "computer_use_enabled": false,
+    "shell_theme": "newyear_glass",
+    "pet_visible": true,
+    "pet_dock_y_ratio": 0.84,
+    "pet_collapsed": false
+  },
+  "windows": {
+    "uia_allowed_processes": [
+      "Telegram.exe",
+      "Discord.exe",
+      "steam.exe",
+      "steamwebhelper.exe"
+    ],
+    "uia_scan_interval_ms": 1500,
+    "dhash_hamming_threshold": 6,
+    "event_debounce_ms": 1500,
+    "ocr_enabled": true,
+    "vision_fallback_enabled": false,
+    "notifications_mode": "reactive",
+    "notifications_critical_apps": [
+      "Phone",
+      "Calls",
+      "Authenticator",
+      "Microsoft.WindowsAlarms",
+      "Windows.SystemToast.SecurityAndMaintenance"
+    ],
+    "overlay_hotkey": "Ctrl+Alt+Z",
+    "mask_opacity": 0.42,
+    "hygiene_tweaks": [
+      {
+        "id": "cdm_start_suggestions",
+        "category": "start_menu",
+        "risk_level": "safe",
+        "subkey": "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager",
+        "value_name": "SubscribedContent-338388Enabled",
+        "value_type": "REG_DWORD",
+        "desired_value": 0,
+        "description": "Отключить рекламные предложения приложений в меню «Пуск»"
+      },
+      {
+        "id": "cdm_windows_tips",
+        "category": "tips",
+        "risk_level": "safe",
+        "subkey": "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager",
+        "value_name": "SubscribedContent-338389Enabled",
+        "value_type": "REG_DWORD",
+        "desired_value": 0,
+        "description": "Отключить советы и подсказки Windows"
+      },
+      {
+        "id": "cdm_settings_suggestions",
+        "category": "settings",
+        "risk_level": "safe",
+        "subkey": "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager",
+        "value_name": "SubscribedContent-353694Enabled",
+        "value_type": "REG_DWORD",
+        "desired_value": 0,
+        "description": "Отключить рекомендуемый контент в приложении «Параметры»"
+      },
+      {
+        "id": "cdm_system_pane_suggestions",
+        "category": "start_menu",
+        "risk_level": "safe",
+        "subkey": "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager",
+        "value_name": "SystemPaneSuggestionsEnabled",
+        "value_type": "REG_DWORD",
+        "desired_value": 0,
+        "description": "Отключить системные рекомендации в меню «Пуск»"
+      },
+      {
+        "id": "cdm_lockscreen_tips",
+        "category": "lockscreen",
+        "risk_level": "safe",
+        "subkey": "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager",
+        "value_name": "RotatingLockScreenOverlayEnabled",
+        "value_type": "REG_DWORD",
+        "desired_value": 0,
+        "description": "Отключить рекламные факты и советы на экране блокировки"
+      },
+      {
+        "id": "explorer_sync_ads",
+        "category": "explorer",
+        "risk_level": "safe",
+        "subkey": "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+        "value_name": "ShowSyncProviderNotifications",
+        "value_type": "REG_DWORD",
+        "desired_value": 0,
+        "description": "Отключить уведомления поставщиков синхронизации (OneDrive/реклама) в Проводнике"
+      },
+      {
+        "id": "taskbar_widgets_feed",
+        "category": "taskbar",
+        "risk_level": "moderate",
+        "subkey": "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+        "value_name": "TaskbarDa",
+        "value_type": "REG_DWORD",
+        "desired_value": 0,
+        "description": "Скрыть новостную ленту Widgets / MSN на панели задач"
+      },
+      {
+        "id": "start_bing_search",
+        "category": "search",
+        "risk_level": "moderate",
+        "subkey": "Software\\Policies\\Microsoft\\Windows\\Explorer",
+        "value_name": "DisableSearchBoxSuggestions",
+        "value_type": "REG_DWORD",
+        "desired_value": 1,
+        "description": "Отключить веб-подсказки Bing в поиске меню «Пуск»"
+      }
+    ]
+  },
+  "budget": {
+    "daily_budget_usd": 0.08,
+    "max_vision_crops_per_day": 60,
+    "min_live_dom_batch_size": 15,
+    "min_heartbeat_batch_size": 20,
+    "heartbeat_max_wait_sec": 1800,
+    "max_heartbeat_context_tokens": 2000,
+    "cloud_embeddings_on_live_path": false,
+    "force_heartbeat_thinking_level": "MINIMAL",
+    "model_pricing_usd_per_1m": {
+      "gemini-decision-1": {
+        "input": 0.10,
+        "output": 0.0,
+        "thinking": 0.0
+      },
+      "gemini-3.5-flash-lite": {
+        "input": 0.30,
+        "output": 2.50,
+        "thinking": 2.50
+      },
+      "gemini-2.5-flash-lite": {
+        "input": 0.10,
+        "output": 0.40,
+        "thinking": 0.40
+      },
+      "gemini-2.5-flash": {
+        "input": 0.30,
+        "output": 2.50,
+        "thinking": 2.50
+      },
+      "gemini-embedding-2": {
+        "input": 0.15,
+        "output": 0.0,
+        "thinking": 0.0
+      },
+      "gemini-embedding-001": {
+        "input": 0.15,
+        "output": 0.0,
+        "thinking": 0.0
+      }
+    }
+  }
+}

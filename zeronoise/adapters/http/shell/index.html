@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="zn-token" content="__ZN_TOKEN__" />
+  <title>ZeroNoise Deck</title>
+  <link rel="stylesheet" href="/shell/static/shell.css" />
+</head>
+<body data-theme="newyear_glass">
+  <div class="glass-ambient" aria-hidden="true"></div>
+  <div class="deck-root">
+    <header class="deck-header glass-card">
+      <div class="brand-row">
+        <div class="mascot-badge" id="miniMascot" title="ZeroNoise">
+          <svg viewBox="0 0 48 48" class="mascot-svg" aria-hidden="true">
+            <circle cx="24" cy="27" r="15" class="owl-body" />
+            <circle cx="19" cy="25" r="2.4" class="owl-eye" />
+            <circle cx="29" cy="25" r="2.4" class="owl-eye" />
+            <polygon points="22,29 26,29 24,33" class="owl-beak" />
+            <polygon points="15,15 33,15 27,4" class="owl-hat" />
+            <rect x="14" y="14" width="20" height="3.2" rx="1.6" class="owl-hat-trim" />
+            <circle cx="28" cy="4.5" r="2.6" class="owl-hat-trim" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">
+            <span class="dot" id="hubDot"></span>
+            ZeroNoise
+            <span class="pill-tag" id="localOnlyTag">L0+L1</span>
+          </div>
+          <div class="brand-sub" id="hubStatusLine">Подключение к ядру...</div>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <button type="button" id="btnTogglePause" class="chip primary">Пауза</button>
+        <select id="modeSelect" class="compact-select" aria-label="Режим фильтрации">
+          <option value="focus">Фокус</option>
+          <option value="balanced">Баланс</option>
+        </select>
+        <button type="button" id="btnQuickNet" class="chip">Сеть: Выкл</button>
+        <button type="button" id="btnCollapseDrawer" class="chip">Свернуть</button>
+      </div>
+    </header>
+
+    <div id="shellError" class="error-box hidden"></div>
+
+    <main class="main-panel glass-card">
+      <nav class="tabs-bar">
+        <button type="button" class="tab-btn active" id="tabBtnBlocking">Блокировки</button>
+        <button type="button" class="tab-btn" id="tabBtnLogs">Логи и Сеть</button>
+        <button type="button" class="tab-btn" id="tabBtnSettings">Настройки</button>
+      </nav>
+
+      <div class="tab-scroll">
+        <section id="tabBlocking" class="tab-pane active">
+          <div class="sub-card">
+            <div class="row-between">
+              <span class="field-label">Маска и прозрачность</span>
+              <div class="censor-grid">
+                <button type="button" class="seg-btn" id="cenOff">Выкл</button>
+                <button type="button" class="seg-btn" id="cenBlur">Лёгкое стекло</button>
+                <button type="button" class="seg-btn" id="cenHide">Матовое стекло</button>
+                <button type="button" class="seg-btn" id="cenFull">Плотный фокус</button>
+              </div>
+            </div>
+            <div class="opacity-row">
+              <label class="muted" for="maskOpacitySlider">Плотность масок:</label>
+              <input id="maskOpacitySlider" type="range" min="15" max="90" step="1" value="42" />
+              <span class="mono-inline" id="maskOpacityVal">42%</span>
+            </div>
+          </div>
+
+          <div class="sub-card">
+            <div class="row-between">
+              <label class="field-label" for="blockDescriptionInput">Что не должно появляться</label>
+              <label class="chk-row"><input id="chkAbstractEnabled" type="checkbox" checked /> Абстрактный ИИ-фильтр (по смыслу)</label>
+            </div>
+            <textarea id="blockDescriptionInput" rows="3" placeholder="Опишите конкретно или абстрактно: например, «скрывай политику, прогревы, кликбейтные новости, shorts и рекламы в Telegram, но оставь рабочие чаты и github.com»..."></textarea>
+
+            <div class="explore-bar">
+              <button type="button" id="btnToggleExplore" class="btn-sm">Исследование</button>
+              <span class="badge" id="samplesCountBadge">0</span>
+              <span class="muted" id="exploreHintText">Зажмите Alt и наведите на блок · Alt+Колесо: глубина (сообщение/лента/панель) · Alt+Клик: выбрать</span>
+              <button type="button" id="btnClearSamples" class="btn-sm danger">Очистить</button>
+            </div>
+
+            <div id="samplesList" class="samples-grid"></div>
+
+            <div class="generate-bar">
+              <div class="btn-row">
+                <button type="button" id="btnPreviewPlan" class="btn-sm">Прочитать, что заблокируется</button>
+              </div>
+              <div class="btn-row">
+                <label class="chk-row"><input id="chkAutoApply" type="checkbox" checked /> Применять сразу</label>
+                <button type="button" id="btnGenerate" class="primary btn-generate">Сгенерировать</button>
+              </div>
+            </div>
+
+            <div id="planPreviewBox" class="plan-preview hidden"></div>
+            <div id="generateResultBox" class="result-banner hidden"></div>
+          </div>
+
+          <div class="sub-card">
+            <div class="row-between">
+              <strong>Проверить сообщение / фразу абстрактным фильтром</strong>
+              <span class="muted">Симуляция решения без блокировки экрана</span>
+            </div>
+            <div class="form-row">
+              <input id="abstractTestInput" placeholder="Вставьте пример сообщения или заголовка для проверки..." />
+              <button type="button" id="btnTestAbstract" class="btn-sm primary">Проверить</button>
+            </div>
+            <div id="abstractTestResult" class="result-banner hidden"></div>
+          </div>
+
+          <div class="sub-card">
+            <div class="row-between">
+              <div>
+                <strong>Что сейчас блокируется</strong>
+                <span class="badge" id="rulesCountBadge">0</span>
+              </div>
+              <button type="button" id="btnClearAllRules" class="btn-sm danger">Очистить все</button>
+            </div>
+            <div id="rulesList" class="scroll-list"></div>
+          </div>
+        </section>
+
+        <section id="tabLogs" class="tab-pane">
+          <div class="sub-card">
+            <div class="row-between">
+              <strong>Сетевой перехват (параллельно с VPN)</strong>
+              <div class="btn-row">
+                <button type="button" id="btnNetToggle" class="btn-sm primary">Включить перехват</button>
+                <button type="button" id="btnNetCaInstall" class="btn-sm">Установить CA</button>
+                <button type="button" id="btnNetCaRemove" class="btn-sm danger">Удалить CA</button>
+              </div>
+            </div>
+            <div class="muted" id="netStatusLine">Проверка сетевого модуля...</div>
+            <div class="muted" id="netCaLine">HTTPS CA: проверка...</div>
+          </div>
+
+          <div class="sub-card logs-card">
+            <div class="row-between">
+              <strong>Живые логи системы</strong>
+              <div class="btn-row">
+                <button type="button" class="btn-sm active" id="logCatAll">Все</button>
+                <button type="button" class="btn-sm" id="logCatFilter">Блокировки</button>
+                <button type="button" class="btn-sm" id="logCatNetwork">Сеть</button>
+                <button type="button" class="btn-sm" id="logCatInspector">Блоки</button>
+                <button type="button" class="btn-sm" id="logCatAi">ИИ</button>
+                <button type="button" class="btn-sm danger" id="btnClearLogs">Очистить</button>
+              </div>
+            </div>
+            <div id="liveLogsList" class="logs-console"></div>
+          </div>
+
+          <div class="sub-card">
+            <div class="row-between">
+              <div>
+                <strong>Ошибочные блокировки</strong>
+                <span class="badge" id="fpCountBadge">0</span>
+              </div>
+              <button type="button" id="btnAuditLocal" class="btn-sm">Проверить (0 ток.)</button>
+            </div>
+            <div id="fpAuditList" class="scroll-mini"></div>
+          </div>
+        </section>
+
+        <section id="tabSettings" class="tab-pane">
+          <div class="sub-card">
+            <div class="row-between">
+              <strong>Ключ и движок ИИ (Windows DPAPI)</strong>
+              <span class="muted" id="engineKeysStatus">Проверка ключей...</span>
+            </div>
+            <div class="settings-grid">
+              <label>Движок
+                <select id="cfgActiveEngine">
+                  <option value="google">Google Gemini</option>
+                  <option value="openai_compat">OpenAI-compatible / Ollama</option>
+                </select>
+              </label>
+              <label>Провайдер ключа
+                <select id="cfgKeyProvider">
+                  <option value="google">google</option>
+                  <option value="openai_compat">openai_compat</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-row">
+              <input id="engineKeyInput" type="password" placeholder="Вставьте API-ключ (AIza... или sk-...)" />
+              <button type="button" id="btnSaveEngineKey" class="primary">Сохранить</button>
+              <button type="button" id="btnTestEngineKey" class="btn-sm">Проверить ключ</button>
+              <button type="button" id="btnClearEngineKey" class="danger">Удалить</button>
+            </div>
+            <div id="engineKeyTestBox" class="result-banner hidden"></div>
+
+            <details class="advanced-models">
+              <summary class="muted">Модели и адрес OpenAI API</summary>
+              <div class="settings-grid adv-grid">
+                <label>OpenAI Base URL <input id="cfgOpenaiBaseUrl" placeholder="http://127.0.0.1:11434/v1" /></label>
+                <label>Decision-модель <input id="cfgDecisionModel" placeholder="gemini-decision-1" /></label>
+                <label>Текстовая модель <input id="cfgTextModel" placeholder="gemini-3.5-flash-lite" /></label>
+                <label>Vision-модель <input id="cfgVisionModel" placeholder="gemini-decision-1" /></label>
+                <label>Embedding-модель <input id="cfgEmbedModel" placeholder="gemini-embedding-2" /></label>
+                <label>Thinking Level
+                  <select id="cfgThinkingLevel">
+                    <option value="MINIMAL">MINIMAL</option>
+                    <option value="LOW">LOW</option>
+                    <option value="MEDIUM">MEDIUM</option>
+                    <option value="HIGH">HIGH</option>
+                  </select>
+                </label>
+              </div>
+              <div class="row-end">
+                <button type="button" id="btnSaveEngineCfg" class="btn-sm primary">Сохранить модели</button>
+              </div>
+            </details>
+          </div>
+
+          <div class="sub-card">
+            <div class="row-between">
+              <strong>Экономия токенов и Budget Guard</strong>
+              <span class="mono-inline" id="budgetUsdLine">$0.0000 / $0.08</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="budgetBarFill"></div>
+            </div>
+            <div class="row-between muted">
+              <span id="funnelSummaryLine">L0: 0 · L1: 0 · L2: 0</span>
+              <span id="budgetTokensLine">0 in / 0 out</span>
+            </div>
+            <div class="settings-grid">
+              <label>Лимит USD/сутки <input id="cfgDailyUsd" type="number" step="0.01" min="0" /></label>
+              <label>Макс. Vision кропов/сутки <input id="cfgMaxVision" type="number" step="1" min="0" /></label>
+            </div>
+            <div class="row-end">
+              <button type="button" id="btnSaveBudgetCfg" class="btn-sm primary">Сохранить лимит</button>
+            </div>
+          </div>
+
+          <div class="sub-card">
+            <div class="row-between">
+              <strong>Оболочка и система</strong>
+              <div class="btn-row">
+                <button type="button" id="btnToggleFrame" class="chip active">Рамка</button>
+                <button type="button" id="btnTogglePet" class="chip active">Питомец</button>
+                <button type="button" id="btnClearCache" class="btn-sm">Сбросить кэш</button>
+                <button type="button" id="btnQuitApp" class="btn-sm danger">Выйти</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+  <script src="/shell/static/shell.js"></script>
+</body>
+</html>

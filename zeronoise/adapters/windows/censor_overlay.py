@@ -1,0 +1,563 @@
+"""Light frosted-glass space & per-message Win32 renderer (per-object layered HWNDs, WDA_EXCLUDEFROMCAPTURE)."""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import hashlib
+import threading
+import time
+from typing import Any
+
+from zeronoise.adapters.windows.system_workers import UiaComReader
+from zeronoise.adapters.windows.win32_common import (
+    CoreWorkerClient,
+    EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_NAMECHANGE,
+    EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZESTART,
+    HTTRANSPARENT,
+    MSG,
+    SW_HIDE,
+    SW_SHOWNOACTIVATE,
+    USER32,
+    WNDPROC,
+    WM_DESTROY,
+    WM_NCHITTEST,
+    WM_QUIT,
+    WS_EX_LAYERED,
+    WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT,
+    WS_POPUP,
+    WinEventWatcher,
+    enable_per_monitor_dpi_v2,
+    get_foreground_hwnd,
+    get_foreground_window_info,
+    get_window_rect,
+    is_window_visible_and_not_minimized,
+    make_frosted_glass_mask_bgra,
+    parse_hex_rgb,
+    register_window_class,
+    set_exclude_from_capture,
+    update_layered_window_bgra,
+)
+from zeronoise.config import EnvOverrides
+
+
+class LightCensorOverlayRenderer:
+    """Renders translucent frosted-glass masks for static regions and individual filtered messages."""
+
+    CLASS_NAME = "ZeroNoiseLightCensorClass"
+
+    def __init__(self, *, env: EnvOverrides | None = None) -> None:
+        self.env = env
+        self._lock = threading.RLock()
+        self._objects: dict[str, dict[str, Any]] = {}
+        self._region_rules: list[dict[str, Any]] = []
+        self._message_masks: dict[str, dict[str, Any]] = {}
+        self._msg_verdict_cache: dict[tuple[str, str], tuple[str, str, float]] = {}
+        self._hwnds: dict[str, int] = {}
+        self._censorship_mode: str = "strict_hide"
+        self._filter_mode: str = "focus"
+        self._mask_opacity: float = 0.42
+        self._blocked_keywords: list[str] = []
+        self._blocked_categories: list[str] = []
+        self._custom_prompt: str = ""
+        self._active_hwnd: int = 0
+        self._stop = threading.Event()
+        self._scan_wake = threading.Event()
+        self._wnd_proc_ref: WNDPROC | None = None
+        self._dirty = threading.Event()
+        self._client: CoreWorkerClient | None = None
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._scan_wake.set()
+
+    def _effective_alpha(self, obj: dict[str, Any]) -> int:
+        base_op = float(obj.get("opacity", self._mask_opacity))
+        base_op = max(0.15, min(0.95, base_op))
+        if self._censorship_mode == "soft_blur":
+            scaled = max(0.15, min(0.85, base_op * 0.72))
+        elif self._censorship_mode == "focus_full":
+            scaled = max(0.25, min(0.88, base_op * 1.38))
+        else:
+            scaled = base_op
+        return int(round(scaled * 255.0))
+
+    def _create_mask_hwnd(self, obj: dict[str, Any]) -> int:
+        assert USER32 is not None
+        ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        if obj.get("click_through", True):
+            ex_style |= WS_EX_TRANSPARENT
+        x, y, w, h = int(obj["x"]), int(obj["y"]), max(24, int(obj["w"])), max(18, int(obj["h"]))
+        hwnd = int(
+            USER32.CreateWindowExW(
+                ex_style,
+                self.CLASS_NAME,
+                str(obj.get("title", "ZeroNoise")),
+                WS_POPUP,
+                x,
+                y,
+                w,
+                h,
+                None,
+                None,
+                None,
+                None,
+            )
+            or 0
+        )
+        if hwnd:
+            set_exclude_from_capture(hwnd)
+            self._paint_mask(hwnd, obj)
+        return hwnd
+
+    def _paint_mask(self, hwnd: int, obj: dict[str, Any]) -> None:
+        x, y, w, h = int(obj["x"]), int(obj["y"]), max(24, int(obj["w"])), max(18, int(obj["h"]))
+        alpha = self._effective_alpha(obj)
+        fill_rgb = parse_hex_rgb(str(obj.get("color", "#0f172a")), (14, 26, 48))
+        accent_rgb = parse_hex_rgb(str(obj.get("accent", "#38bdf8")), (56, 189, 248))
+        lbl = str(obj.get("badge_label") or "")
+        bgra = make_frosted_glass_mask_bgra(
+            w,
+            h,
+            fill_rgb=fill_rgb,
+            alpha=alpha,
+            border_rgb=accent_rgb,
+            label=lbl,
+        )
+        update_layered_window_bgra(hwnd, x, y, w, h, bgra)
+
+    @staticmethod
+    def _match_foreground_rule(
+        fg_proc_low: str,
+        fg_title_low: str,
+        rule: dict[str, Any],
+    ) -> bool:
+        rule_proc = str(rule.get("process") or "").lower()
+        if not rule_proc or (rule_proc != "*" and rule_proc != fg_proc_low):
+            return False
+        title_sub = str(rule.get("title_contains") or "").lower()
+        if title_sub and title_sub not in fg_title_low:
+            return False
+        return True
+
+    def _resolve_static_region_masks(
+        self,
+        region_rules: list[dict[str, Any]],
+        filter_mode: str,
+        base_opacity: float,
+    ) -> dict[str, dict[str, Any]]:
+        if not region_rules or filter_mode == "paused":
+            return {}
+        fg_info = get_foreground_window_info()
+        if fg_info is None or fg_info.bbox is None or fg_info.bbox.w <= 30 or fg_info.bbox.h <= 30:
+            return {}
+        if not is_window_visible_and_not_minimized(fg_info.hwnd):
+            return {}
+        proc_low = (fg_info.process_name or "").lower()
+        title_low = (fg_info.title or "").lower()
+        out: dict[str, dict[str, Any]] = {}
+        for entry in region_rules:
+            rule = entry.get("rule") if isinstance(entry.get("rule"), dict) else None
+            if not rule:
+                continue
+            if str(rule.get("scope") or "region") == "messages":
+                continue
+            if not self._match_foreground_rule(proc_low, title_low, rule):
+                continue
+            oid = f"reg_{entry.get('id', '')}"
+            op = rule.get("opacity")
+            out[oid] = {
+                "id": oid,
+                "target_hwnd": fg_info.hwnd,
+                "x": fg_info.bbox.x + int(float(rule["rx"]) * fg_info.bbox.w),
+                "y": fg_info.bbox.y + int(float(rule["ry"]) * fg_info.bbox.h),
+                "w": max(24, int(float(rule["rw"]) * fg_info.bbox.w)),
+                "h": max(18, int(float(rule["rh"]) * fg_info.bbox.h)),
+                "title": str(rule.get("label") or entry.get("reason") or "Скрыто ZeroNoise"),
+                "badge_label": str(rule.get("label") or "Скрыто ZeroNoise")[:44],
+                "color": "#0e1a30",
+                "accent": "#38bdf8",
+                "opacity": float(op) if op is not None else base_opacity,
+                "click_through": True,
+            }
+        return out
+
+    def _scan_messages_once(self) -> None:
+        with self._lock:
+            region_rules = list(self._region_rules)
+            filter_mode = self._filter_mode
+            censorship_mode = self._censorship_mode
+            base_opacity = self._mask_opacity
+            policy_kws = list(self._blocked_keywords)
+            has_global_abstract = bool(self._custom_prompt or self._blocked_categories)
+            client = self._client
+
+        msg_rules = [
+            e
+            for e in region_rules
+            if isinstance(e.get("rule"), dict) and str(e["rule"].get("scope") or "region") == "messages"
+        ]
+        if not msg_rules or filter_mode == "paused" or censorship_mode == "off":
+            with self._lock:
+                if self._message_masks:
+                    self._message_masks = {}
+                    self._dirty.set()
+            return
+
+        fg = get_foreground_window_info()
+        if fg is None or fg.bbox is None or fg.bbox.w <= 30 or fg.bbox.h <= 30:
+            return
+        if not is_window_visible_and_not_minimized(fg.hwnd):
+            return
+
+        proc_low = (fg.process_name or "").lower()
+        title_low = (fg.title or "").lower()
+        matching = [e for e in msg_rules if self._match_foreground_rule(proc_low, title_low, e["rule"])]
+        if not matching:
+            with self._lock:
+                if self._message_masks:
+                    self._message_masks = {}
+                    self._dirty.set()
+            return
+
+        new_masks: dict[str, dict[str, Any]] = {}
+        now = time.monotonic()
+
+        for entry in matching:
+            rid = str(entry.get("id", "0"))
+            rule = entry["rule"]
+            cx = fg.bbox.x + int(float(rule["rx"]) * fg.bbox.w)
+            cy = fg.bbox.y + int(float(rule["ry"]) * fg.bbox.h)
+            cw = max(40, int(float(rule["rw"]) * fg.bbox.w))
+            ch = max(30, int(float(rule["rh"]) * fg.bbox.h))
+            rule_kws = [str(k).strip().lower() for k in (rule.get("keywords") or []) if str(k).strip()]
+            combined_kws = rule_kws + [k.lower() for k in policy_kws if k]
+            use_abstract = bool(rule.get("abstract_prompt") or has_global_abstract)
+            rule_opacity = float(rule["opacity"]) if rule.get("opacity") is not None else base_opacity
+
+            items = UiaComReader.read_visible_messages_in_rect(fg.hwnd, (cx, cy, cw, ch))
+            if not items:
+                continue
+
+            ai_needed: list[tuple[str, str, dict[str, Any]]] = []
+            for idx, item in enumerate(items):
+                txt = str(item.get("text") or "").strip()
+                if not txt:
+                    continue
+                low_txt = txt.lower()
+                matched_kw = next((k for k in combined_kws if k in low_txt), "")
+                if matched_kw:
+                    oid = f"msg_{rid}_{idx}"
+                    new_masks[oid] = {
+                        "id": oid,
+                        "target_hwnd": fg.hwnd,
+                        "x": int(item["x"]),
+                        "y": int(item["y"]),
+                        "w": int(item["w"]),
+                        "h": int(item["h"]),
+                        "title": "Скрыто ZeroNoise",
+                        "badge_label": f"Скрыто ({matched_kw})"[:40],
+                        "color": "#0e1a30",
+                        "accent": "#38bdf8",
+                        "opacity": rule_opacity,
+                        "click_through": True,
+                    }
+                    continue
+
+                if use_abstract and client is not None:
+                    thash = hashlib.sha256(f"{rule.get('abstract_prompt', '')}|{txt}".encode("utf-8")).hexdigest()[:16]
+                    cached = self._msg_verdict_cache.get((rid, thash))
+                    if cached is not None and (now - cached[2]) < 300.0:
+                        if cached[0] == "BLOCK":
+                            oid = f"msg_{rid}_{idx}"
+                            new_masks[oid] = {
+                                "id": oid,
+                                "target_hwnd": fg.hwnd,
+                                "x": int(item["x"]),
+                                "y": int(item["y"]),
+                                "w": int(item["w"]),
+                                "h": int(item["h"]),
+                                "title": "Скрыто ZeroNoise",
+                                "badge_label": f"Скрыто ИИ: {cached[1]}"[:44],
+                                "color": "#0e1a30",
+                                "accent": "#fcd34d",
+                                "opacity": rule_opacity,
+                                "click_through": True,
+                            }
+                    else:
+                        ai_needed.append((thash, txt, item))
+
+            if ai_needed and client is not None:
+                batch = ai_needed[:12]
+                obs_payload = [
+                    {
+                        "id": f"u_{rid}_{i}",
+                        "source": "uia",
+                        "app_or_domain": fg.process_name or "desktop",
+                        "title": txt[:300],
+                        "snippet": str(rule.get("abstract_prompt") or txt[300:600]),
+                    }
+                    for i, (_th, txt, _it) in enumerate(batch)
+                ]
+                try:
+                    resp = client.post("/api/classify", {"items": obs_payload, "force_cloud": True})
+                    results = resp.get("results") if isinstance(resp, dict) else []
+                    if isinstance(results, list):
+                        by_id = {str(r.get("id")): r for r in results if isinstance(r, dict)}
+                        for i, (thash, _txt, item) in enumerate(batch):
+                            dec = by_id.get(f"u_{rid}_{i}")
+                            if not dec:
+                                continue
+                            verdict = str(dec.get("verdict") or "ALLOW").upper()
+                            cat = str(dec.get("category") or "фильтр")
+                            self._msg_verdict_cache[(rid, thash)] = (verdict, cat, time.monotonic())
+                            if len(self._msg_verdict_cache) > 500:
+                                self._msg_verdict_cache.clear()
+                            if verdict == "BLOCK":
+                                oid = f"msg_{rid}_ai_{i}"
+                                new_masks[oid] = {
+                                    "id": oid,
+                                    "target_hwnd": fg.hwnd,
+                                    "x": int(item["x"]),
+                                    "y": int(item["y"]),
+                                    "w": int(item["w"]),
+                                    "h": int(item["h"]),
+                                    "title": "Скрыто ZeroNoise",
+                                    "badge_label": f"Скрыто ИИ: {cat}"[:44],
+                                    "color": "#0e1a30",
+                                    "accent": "#fcd34d",
+                                    "opacity": rule_opacity,
+                                    "click_through": True,
+                                }
+                except Exception:
+                    pass
+
+        with self._lock:
+            if new_masks != self._message_masks:
+                self._message_masks = new_masks
+                self._dirty.set()
+
+    def _scan_messages_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._scan_messages_once()
+            except Exception:
+                pass
+            self._scan_wake.wait(timeout=0.45)
+            self._scan_wake.clear()
+
+    def _sync_windows(self) -> None:
+        if USER32 is None:
+            return
+        with self._lock:
+            wanted = dict(self._objects)
+            mode = self._censorship_mode
+            region_rules = list(self._region_rules)
+            filter_mode = self._filter_mode
+            base_opacity = self._mask_opacity
+            msg_masks = dict(self._message_masks)
+            fg = get_foreground_hwnd() or self._active_hwnd
+
+        wanted.update(self._resolve_static_region_masks(region_rules, filter_mode, base_opacity))
+        if filter_mode != "paused" and mode != "off":
+            wanted.update(msg_masks)
+
+        # Destroy removed HWNDs
+        for oid in list(self._hwnds.keys()):
+            if oid not in wanted:
+                hwnd = self._hwnds.pop(oid)
+                USER32.DestroyWindow(wintypes.HWND(hwnd))
+
+        for oid, obj in wanted.items():
+            hwnd = self._hwnds.get(oid)
+            if not hwnd:
+                hwnd = self._create_mask_hwnd(obj)
+                if not hwnd:
+                    continue
+                self._hwnds[oid] = hwnd
+
+            target_hwnd = int(obj.get("target_hwnd", 0))
+            if mode == "off" or filter_mode == "paused":
+                USER32.ShowWindow(wintypes.HWND(hwnd), SW_HIDE)
+                continue
+
+            if target_hwnd > 0:
+                if not is_window_visible_and_not_minimized(target_hwnd) or (fg and fg != target_hwnd):
+                    USER32.ShowWindow(wintypes.HWND(hwnd), SW_HIDE)
+                    continue
+                rect = get_window_rect(target_hwnd)
+                if rect is None:
+                    USER32.ShowWindow(wintypes.HWND(hwnd), SW_HIDE)
+                    continue
+
+            self._paint_mask(hwnd, obj)
+            USER32.ShowWindow(wintypes.HWND(hwnd), SW_SHOWNOACTIVATE)
+
+    def _on_hub_event(self, ev: dict[str, Any]) -> None:
+        etype = str(ev.get("type", ""))
+        payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+        with self._lock:
+            if etype == "hub.snapshot":
+                scene = payload.get("scene") if isinstance(payload.get("scene"), dict) else {}
+                self._objects = {str(o["id"]): o for o in scene.get("objects", []) if isinstance(o, dict)}
+                pol = payload.get("policy") if isinstance(payload.get("policy"), dict) else {}
+                self._censorship_mode = str(pol.get("censorship_mode", self._censorship_mode))
+                self._filter_mode = str(pol.get("mode", self._filter_mode))
+                if isinstance(pol.get("blocked_keywords"), list):
+                    self._blocked_keywords = [str(x) for x in pol["blocked_keywords"]]
+                if isinstance(pol.get("blocked_categories"), list):
+                    self._blocked_categories = [str(x) for x in pol["blocked_categories"]]
+                if "custom_prompt" in pol:
+                    self._custom_prompt = str(pol.get("custom_prompt") or "")
+                win = payload.get("windows") if isinstance(payload.get("windows"), dict) else {}
+                if win.get("mask_opacity") is not None:
+                    self._mask_opacity = max(0.15, min(0.95, float(win["mask_opacity"])))
+                if isinstance(payload.get("window_region_rules"), list):
+                    self._region_rules = list(payload["window_region_rules"])
+            elif etype == "scene.updated":
+                self._objects = {str(o["id"]): o for o in payload.get("objects", []) if isinstance(o, dict)}
+            elif etype == "policy.updated":
+                self._censorship_mode = str(payload.get("censorship_mode", self._censorship_mode))
+                self._filter_mode = str(payload.get("mode", self._filter_mode))
+                doms = payload.get("domains") if isinstance(payload.get("domains"), dict) else {}
+                if isinstance(doms.get("blocked_keywords"), list):
+                    self._blocked_keywords = [str(x) for x in doms["blocked_keywords"]]
+                if isinstance(payload.get("blocked_categories"), list):
+                    self._blocked_categories = [str(x) for x in payload["blocked_categories"]]
+                if "custom_prompt" in payload:
+                    self._custom_prompt = str(payload.get("custom_prompt") or "")
+                self._msg_verdict_cache.clear()
+                self._scan_wake.set()
+            elif etype == "config.updated" and payload.get("section") == "windows":
+                cfg = payload.get("config") if isinstance(payload.get("config"), dict) else {}
+                if cfg.get("mask_opacity") is not None:
+                    self._mask_opacity = max(0.15, min(0.95, float(cfg["mask_opacity"])))
+            elif etype in {"rules.updated", "proposals.updated"}:
+                if isinstance(payload.get("window_region_rules"), list):
+                    self._region_rules = list(payload["window_region_rules"])
+                self._msg_verdict_cache.clear()
+                self._scan_wake.set()
+            elif etype == "window.changed":
+                self._active_hwnd = int(payload.get("hwnd") or 0)
+                self._scan_wake.set()
+        self._dirty.set()
+
+    def _on_win_event(self, ev: int, hwnd: int) -> None:
+        if ev in {
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_NAMECHANGE,
+            EVENT_OBJECT_DESTROY,
+        }:
+            if ev == EVENT_SYSTEM_FOREGROUND:
+                with self._lock:
+                    self._active_hwnd = hwnd
+                self._scan_wake.set()
+            elif ev == EVENT_OBJECT_LOCATIONCHANGE or ev == EVENT_OBJECT_NAMECHANGE:
+                self._scan_wake.set()
+            self._dirty.set()
+
+    def run(self, *, demo_duration_sec: float | None = None) -> None:
+        if USER32 is None:
+            return
+        enable_per_monitor_dpi_v2()
+
+        def _wnd_proc(hwnd, msg, wp, lp):
+            if msg == WM_NCHITTEST:
+                return HTTRANSPARENT
+            if msg == WM_DESTROY:
+                return 0
+            return USER32.DefWindowProcW(hwnd, msg, wp, lp)
+
+        self._wnd_proc_ref = WNDPROC(_wnd_proc)
+        register_window_class(self.CLASS_NAME, self._wnd_proc_ref)
+
+        if demo_duration_sec is not None:
+            self._objects = {
+                "demo_mask": {
+                    "id": "demo_mask",
+                    "target_hwnd": 0,
+                    "x": 80,
+                    "y": 80,
+                    "w": 360,
+                    "h": 110,
+                    "title": "ZeroNoise Light Censor Demo",
+                    "badge_label": "ZeroNoise Demo",
+                    "color": "#0e1a30",
+                    "accent": "#38bdf8",
+                    "opacity": 0.42,
+                    "click_through": True,
+                }
+            }
+            self._sync_windows()
+            end = time.monotonic() + float(demo_duration_sec)
+            msg = MSG()
+            while time.monotonic() < end:
+                if USER32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                    USER32.TranslateMessage(ctypes.byref(msg))
+                    USER32.DispatchMessageW(ctypes.byref(msg))
+                time.sleep(0.03)
+            for hwnd in list(self._hwnds.values()):
+                USER32.DestroyWindow(wintypes.HWND(hwnd))
+            self._hwnds.clear()
+            return
+
+        watcher = WinEventWatcher(self._on_win_event)
+        watcher.start()
+        client = CoreWorkerClient(
+            worker_id="censor_light",
+            role="overlay",
+            topics=["scene", "policy", "window", "rules", "proposals", "config"],
+            env=self.env,
+        )
+        self._client = client
+
+        import asyncio
+
+        ws_thread = threading.Thread(
+            target=lambda: asyncio.run(
+                client.run_ws_loop(on_event=self._on_hub_event, stop_event=self._stop)
+            ),
+            name="ZeroNoiseCensorWS",
+            daemon=True,
+        )
+        ws_thread.start()
+
+        scan_thread = threading.Thread(
+            target=self._scan_messages_loop,
+            name="ZeroNoiseMessageScanner",
+            daemon=True,
+        )
+        scan_thread.start()
+
+        msg = MSG()
+        try:
+            while not self._stop.is_set():
+                if self._dirty.is_set():
+                    self._dirty.clear()
+                    self._sync_windows()
+                while USER32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                    if msg.message == WM_QUIT:
+                        self._stop.set()
+                        break
+                    USER32.TranslateMessage(ctypes.byref(msg))
+                    USER32.DispatchMessageW(ctypes.byref(msg))
+                time.sleep(0.025)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self._stop.set()
+            self._scan_wake.set()
+            watcher.stop()
+            for hwnd in list(self._hwnds.values()):
+                USER32.DestroyWindow(wintypes.HWND(hwnd))
+            self._hwnds.clear()
+            client.close()
+            self._client = None

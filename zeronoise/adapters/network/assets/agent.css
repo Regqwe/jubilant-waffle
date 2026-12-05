@@ -1,0 +1,94 @@
+/* ZeroNoise universal injected browser agent stylesheet */
+.zn-pending {
+  opacity: 0.48 !important;
+  filter: blur(2px) !important;
+  transition: opacity 0.16s ease, filter 0.16s ease !important;
+}
+
+.zn-hidden {
+  display: none !important;
+}
+
+body.zn-reveal-hidden .zn-hidden {
+  display: block !important;
+  outline: 2px dashed rgba(56, 189, 248, 0.7) !important;
+  opacity: 0.45 !important;
+}
+
+.zn-card-host {
+  position: relative !important;
+}
+
+.zn-hover-bar {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2147483000;
+  display: none;
+  gap: 4px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  font-family: system-ui, -apple-system, sans-serif;
+}
+
+.zn-card-host:hover > .zn-hover-bar,
+.zn-hover-bar:focus-within {
+  display: inline-flex;
+}
+
+.zn-btn {
+  border: none;
+  border-radius: 4px;
+  padding: 2px 7px;
+  font-size: 11px;
+  line-height: 1.4;
+  font-weight: 600;
+  cursor: pointer;
+  color: #f8fafc;
+  background: #334155;
+}
+
+.zn-btn:hover {
+  background: #475569;
+}
+
+.zn-btn-noise {
+  background: rgba(239, 68, 68, 0.85);
+}
+
+.zn-btn-noise:hover {
+  background: rgba(220, 38, 38, 0.95);
+}
+
+.zn-btn-useful {
+  background: rgba(16, 185, 129, 0.85);
+}
+
+.zn-btn-useful:hover {
+  background: rgba(5, 150, 105, 0.95);
+}
+
+.zn-pill {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 2147483600;
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.92);
+  color: #e2e8f0;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 12px;
+}
+
+.zn-pill.zn-visible {
+  display: inline-flex;
+}

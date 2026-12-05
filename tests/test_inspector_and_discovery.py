@@ -1,0 +1,517 @@
+"""Tests for infinite GET loop fix, unified /shell settings, native region inspector, AI discovery, and URL pattern blocking."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+
+from fastapi.testclient import TestClient
+import httpx
+
+from tests.conftest import InMemorySecretBackend
+from zeronoise.adapters.dpapi_secrets import SecretManager
+from zeronoise.adapters.engines.google import GoogleGeminiEngine
+from zeronoise.adapters.windows.region_inspector import (
+    render_inspector_overlay_bgra,
+    render_selection_box_bgra,
+)
+from zeronoise.adapters.windows.win32_common import (
+    crop_and_downscale_bgra,
+    encode_bgra_to_png,
+    make_frosted_glass_mask_bgra,
+    render_text_badge_bgra,
+)
+from zeronoise.bootstrap import build_container, create_app
+from zeronoise.config import ConfigManager
+from zeronoise.core.application.network_filter import NetworkFilterService
+from zeronoise.core.domain.models import describe_rule_human, format_window_region_rule, parse_window_region_rule
+from zeronoise.core.domain.network import PageBridgeTokenSigner
+
+
+class _FakeFlow:
+    def __init__(self, *, url: str, host: str, path: str, headers: dict[str, str] | None = None) -> None:
+        self.method = "GET"
+        self.scheme = "https"
+        self.host = host
+        self.port = 443
+        self.path = path
+        self.url = url
+        self.request_headers = dict(headers or {})
+        self.request_body = b""
+        self.response_status: int | None = None
+        self.response_headers: dict[str, str] = {}
+        self.response_body: bytes | None = None
+
+    def has_response(self) -> bool:
+        return self.response_body is not None
+
+    def set_response(self, status: int, body: bytes, headers: dict[str, str]) -> None:
+        self.response_status = status
+        self.response_body = body
+        self.response_headers = dict(headers)
+
+    def set_response_header(self, name: str, value: str) -> None:
+        self.response_headers[name] = value
+
+    def delete_response_header(self, name: str) -> None:
+        self.response_headers.pop(name, None)
+
+    def update_response_body(self, body: bytes) -> None:
+        self.response_body = body
+
+
+class _StubBridge:
+    async def get_policy_summary(self) -> dict:
+        return {
+            "mode": "focus",
+            "blocked_domains": [],
+            "blocked_url_patterns": ["/shorts/", "/reels/"],
+        }
+
+    async def check_domain(self, domain: str, *, source: str = "mitm") -> dict:
+        return {"domain": domain, "verdict": "ALLOW", "category": "неизвестно", "reason": ""}
+
+    async def classify(self, items, *, fast_only: bool = False, timeout_sec=None):
+        return {"results": []}
+
+    async def send_feedback(self, *, text: str, domain: str, desired_action: str, app: str = ""):
+        return {"ok": True}
+
+    async def undo_feedback(self, vector_id: int):
+        return None
+
+
+def test_audit_get_does_not_publish_ws_loop_and_shell_filters_noisy_events(tmp_env) -> None:
+    app = create_app(env=tmp_env, secret_backend=InMemorySecretBackend())
+    headers = {"X-ZeroNoise-Token": tmp_env.api_token}
+
+    with TestClient(app) as client:
+        container = app.state.container
+        published_types: list[str] = []
+        orig_publish = container.data_hub.publish
+
+        def _spy_publish(ev) -> None:
+            published_types.append(ev.type)
+            orig_publish(ev)
+
+        container.data_hub.publish = _spy_publish
+        try:
+            # Passive GET polling must NOT emit audit.fp_updated (prevents self-amplifying /ws/hub -> refreshAll loop)
+            r_get = client.get("/api/audit/false-positives", headers=headers)
+            assert r_get.status_code == 200
+            assert "audit.fp_updated" not in published_types
+
+            # Explicit POST audit run still emits audit.fp_updated
+            r_post = client.post("/api/audit/false-positives/run", headers=headers, json={"use_ai": False})
+            assert r_post.status_code == 200
+            assert "audit.fp_updated" in published_types
+        finally:
+            container.data_hub.publish = orig_publish
+
+        js = client.get("/shell/static/shell.js").text
+        assert "refreshInFlight" in js
+        assert 'etype === "hub.snapshot" || etype === "worker.heartbeat" || etype === "window.changed"' in js
+
+
+def test_unified_shell_settings_keys_runtime_and_csp(tmp_env) -> None:
+    app = create_app(env=tmp_env, secret_backend=InMemorySecretBackend())
+    headers = {"X-ZeroNoise-Token": tmp_env.api_token}
+
+    with TestClient(app) as client:
+        html_text = client.get("/shell").text
+        js_text = client.get("/shell/static/shell.js").text
+        assert "btnToggleExplore" in html_text
+        assert "btnGenerate" in html_text
+        assert "btnPreviewPlan" in html_text
+        assert "maskOpacitySlider" in html_text
+        assert "chkAbstractEnabled" in html_text
+        assert "planPreviewBox" in html_text
+        assert "btnTestAbstract" in html_text
+        assert "abstractTestInput" in html_text
+        assert "blockDescriptionInput" in html_text
+        assert "liveLogsList" in html_text
+        assert "engineKeyInput" in html_text
+        assert "onclick=" not in html_text.lower()
+        assert "innerHTML" not in js_text and "eval(" not in js_text
+
+        # Configure Google + OpenAI-compatible keys & runtime URL & policy models from unified shell API
+        r_g = client.put(
+            "/api/secrets/engine-key",
+            headers=headers,
+            json={"provider": "google", "api_key": "AIza-shell-unified-123"},
+        )
+        assert r_g.status_code == 200 and r_g.json()["configured"] is True
+
+        r_o = client.put(
+            "/api/secrets/engine-key",
+            headers=headers,
+            json={"provider": "openai_compat", "api_key": "sk-test-oai-999"},
+        )
+        assert r_o.status_code == 200 and r_o.json()["configured"] is True
+
+        r_rt = client.put(
+            "/api/runtime",
+            headers=headers,
+            json={"openai_base_url": "http://127.0.0.1:11434/v1"},
+        )
+        assert r_rt.status_code == 200
+        assert r_rt.json()["runtime"]["openai_base_url"] == "http://127.0.0.1:11434/v1"
+
+        r_pol = client.put(
+            "/api/policy",
+            headers=headers,
+            json={
+                "blocked_categories": ["shorts", "реклама"],
+                "allowed_topics": ["программирование", "документация"],
+                "custom_prompt": "Скрывай всё кроме учёбы",
+            },
+        )
+        assert r_pol.status_code == 200
+        assert "shorts" in r_pol.json()["blocked_categories"]
+
+        r_wcfg = client.put(
+            "/api/windows/config",
+            headers=headers,
+            json={"mask_opacity": 0.35},
+        )
+        assert r_wcfg.status_code == 200
+        assert abs(float(r_wcfg.json()["mask_opacity"]) - 0.35) < 1e-6
+
+
+def test_region_helpers_and_crop_bgra() -> None:
+    raw = format_window_region_rule(
+        process="Telegram.exe",
+        title_contains="Telegram",
+        rx=0.65,
+        ry=0.1,
+        rw=0.5,  # gets clamped to 1.0 - 0.65 = 0.35
+        rh=0.4,
+        label="Сторис",
+    )
+    parsed = parse_window_region_rule(raw)
+    assert parsed is not None
+    assert parsed["process"] == "telegram.exe"
+    assert abs(parsed["rw"] - 0.35) < 1e-4
+
+    src = bytes([10, 20, 30, 255] * (100 * 80))
+    cw, ch, cropped = crop_and_downscale_bgra(100, 80, src, 10, 10, 80, 60, max_edge=40)
+    assert cw == 40 and ch == 30 and len(cropped) == 40 * 30 * 4
+
+    overlay_bgra = render_inspector_overlay_bgra(
+        120,
+        80,
+        active_rect=(10, 10, 40, 30),
+        picked_rects=[(60, 20, 30, 20)],
+    )
+    assert len(overlay_bgra) == 120 * 80 * 4
+
+    raw_msg = format_window_region_rule(
+        process="Telegram.exe",
+        title_contains="Чат",
+        rx=0.3,
+        ry=0.1,
+        rw=0.65,
+        rh=0.8,
+        label="Лента сообщений",
+        scope="messages",
+        keywords=["реклама", "промокод"],
+        abstract_prompt="убери прогревы",
+        opacity=0.45,
+    )
+    parsed_msg = parse_window_region_rule(raw_msg)
+    assert parsed_msg is not None
+    assert parsed_msg["scope"] == "messages"
+    assert "реклама" in parsed_msg["keywords"]
+    assert parsed_msg["abstract_prompt"] == "убери прогревы"
+    assert abs(float(parsed_msg["opacity"]) - 0.45) < 1e-4
+
+    human_msg = describe_rule_human("blocked_window_region", raw_msg, "Реклама в чате")
+    assert human_msg["scope"] == "messages"
+    assert "гаджет остаётся доступен" in human_msg["detail"].lower()
+    assert "сообщени" in human_msg["title"].lower()
+
+    glass = make_frosted_glass_mask_bgra(64, 48, alpha=107, label="Скрыто")
+    assert len(glass) == 64 * 48 * 4
+    sel_box = render_selection_box_bgra(120, 80)
+    assert len(sel_box) == 120 * 80 * 4
+    badge = render_text_badge_bgra(160, 32, "Тест HUD")
+    assert len(badge) == 160 * 32 * 4
+
+
+def test_inspector_multimodal_and_goal_synthesis_with_dry_run_and_undo(tmp_env) -> None:
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if ":generateContent" not in url:
+            return httpx.Response(404)
+        body = json.loads(request.content.decode("utf-8"))
+        parts = body["contents"][0]["parts"]
+        user_txt = "\n".join(str(p.get("text", "")) for p in parts if "text" in p)
+        if "sample_id=" in user_txt:
+            assert any("inlineData" in p for p in parts)
+            res = {
+                "summary": "Обнаружена полка коротких видео и правая панель рекомендаций.",
+                "rules": [
+                    {
+                        "kind": "blocked_url_pattern",
+                        "value": "/shorts/",
+                        "confidence": 0.94,
+                        "reason": "Полка Shorts",
+                    },
+                    {
+                        "kind": "blocked_window_region",
+                        "value": json.dumps(
+                            {
+                                "process": "chrome.exe",
+                                "title_contains": "youtube",
+                                "rx": 0.68,
+                                "ry": 0.14,
+                                "rw": 0.28,
+                                "rh": 0.65,
+                                "label": "Боковая колонка",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        "confidence": 0.91,
+                        "reason": "Правая лента рекомендаций",
+                    },
+                ],
+            }
+        else:
+            res = {
+                "summary": "Синтезирован фокус-пакет без новостей и соцсетей.",
+                "rules": [
+                    {"kind": "blocked_domain", "value": "online.sberbank.ru", "confidence": 0.9, "reason": "Должно быть отфильтровано SNI"},
+                    {"kind": "blocked_domain", "value": "lenta.ru", "confidence": 0.89, "reason": "Новости"},
+                    {"kind": "blocked_keyword", "value": "Программирование", "confidence": 0.80, "reason": "Тест dry-run FP"},
+                ],
+                "blocked_categories_add": ["сплетни"],
+                "allowed_topics_add": ["системное программирование"],
+                "custom_prompt_suggestion": "Разрешай только разработку и документацию.",
+            }
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": json.dumps(res, ensure_ascii=False)}]}}],
+                "usageMetadata": {"promptTokenCount": 250, "candidatesTokenCount": 60, "thoughtsTokenCount": 4},
+            },
+        )
+
+    backend = InMemorySecretBackend()
+    sec_mgr = SecretManager(backend, env_engine_keys={"google": "AIza-disc-key"})
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+    eng = GoogleGeminiEngine(secret_manager=sec_mgr, client=mock_http)
+    tmp_env.google_api_key = "AIza-disc-key"
+
+    app = create_app(env=tmp_env, engines_override={"google": eng}, secret_backend=backend)
+    headers = {"X-ZeroNoise-Token": tmp_env.api_token}
+
+    with TestClient(app) as client:
+        # Seed allowed_topics so dry-run detects fp_warning on overly broad keyword
+        r_pol_seed = client.put(
+            "/api/policy",
+            headers=headers,
+            json={"allowed_topics": ["программирование"]},
+        )
+        assert r_pol_seed.status_code == 200
+        # Log an allowed technical event so dry-run detects fp_warning on overly broad keyword
+        container = app.state.container
+        container.event_repo.log(
+            source="dom",
+            app_or_domain="docs.python.org",
+            url="https://docs.python.org/3/",
+            title="Программирование на Python — официальная документация",
+            verdict="ALLOW",
+            action="ALLOW",
+            noise_score=0.05,
+            confidence=0.95,
+            category="полезное",
+            reason="allowed",
+            engine_layer="fast_rules",
+            cache_hit=False,
+        )
+
+        # 1. Pick native sample with valid tiny PNG crop
+        tiny_png = encode_bgra_to_png(8, 8, bytes([20, 40, 80, 255] * 64))
+        crop_b64 = base64.b64encode(tiny_png).decode("ascii")
+        r_add = client.post(
+            "/api/inspector/samples",
+            headers=headers,
+            json={
+                "process_name": "chrome.exe",
+                "window_title": "YouTube - Google Chrome",
+                "hwnd": 12345,
+                "rx": 0.68,
+                "ry": 0.14,
+                "rw": 0.28,
+                "rh": 0.65,
+                "pixel_x": 800,
+                "pixel_y": 140,
+                "pixel_w": 320,
+                "pixel_h": 500,
+                "uia_name": "Shorts",
+                "uia_control_type": "Pane",
+                "crop_b64": crop_b64,
+            },
+        )
+        assert r_add.status_code == 200
+        sample_id = r_add.json()["sample"]["id"]
+
+        # 2. Analyze samples via AI multimodal discovery -> produces proposals (pending by default)
+        r_ana = client.post(
+            "/api/inspector/analyze",
+            headers=headers,
+            json={"sample_ids": [sample_id], "user_goal": "Убрать рекомендации и шортс", "auto_apply": False},
+        )
+        assert r_ana.status_code == 200
+        ana = r_ana.json()
+        assert ana["analyzed_samples"] == 1
+        assert ana["ai_used"] is True
+        assert any(p["rule_kind"] == "blocked_window_region" for p in ana["proposals"])
+
+        # Apply all pending proposals and verify window_region_rules shows up in hub state
+        r_app_all = client.post("/api/proposals/apply-all", headers=headers)
+        assert r_app_all.status_code == 200 and r_app_all.json()["applied_count"] >= 1
+        hub_state = client.get("/api/hub/state", headers=headers).json()
+        assert len(hub_state["window_region_rules"]) == 1
+
+        # 3. Goal synthesis with SNI bypass protection & dry-run FP warning
+        r_syn = client.post(
+            "/api/discovery/synthesize",
+            headers=headers,
+            json={"goal": "Убери новости, оставь только программирование", "auto_apply": False, "update_policy_topics": True},
+        )
+        assert r_syn.status_code == 200
+        syn = r_syn.json()
+        assert syn["ai_used"] is True
+        rule_vals = {p["rule_value"] for p in syn["proposals"]}
+        assert "online.sberbank.ru" not in rule_vals
+        assert "lenta.ru" in rule_vals
+        assert any(d["fp_warning"] for d in syn["dry_run"] if d["value"] == "Программирование")
+
+        # 4. Offline synthesis fallback when budget is exhausted or offline
+        eng_off = create_app(env=tmp_env, secret_backend=InMemorySecretBackend())
+        with TestClient(eng_off) as c_off:
+            r_off = c_off.post(
+                "/api/discovery/synthesize",
+                headers=headers,
+                json={"goal": "Убери shorts, новости и игры, оставь github.com", "auto_apply": True},
+            )
+            assert r_off.status_code == 200
+            d_off = r_off.json()
+            assert d_off["ai_used"] is False
+            vals = {p["rule_value"] for p in d_off["proposals"]}
+            # /shorts/ was already applied above so deduplication skips it, while /clips/ and github.com are added
+            assert "/clips/" in vals and "github.com" in vals
+            # Undo one auto-applied proposal cleanly
+            first_prop = d_off["proposals"][0]
+            assert first_prop["status"] == "applied"
+            r_undo = c_off.post(f"/api/proposals/{first_prop['id']}/reject", headers=headers)
+            assert r_undo.status_code == 200 and r_undo.json()["status"] == "undone"
+
+            # 5. Unified /api/blocking/generate combining description + picked samples + logs
+            r_gen = c_off.post(
+                "/api/blocking/generate",
+                headers=headers,
+                json={"description": "Убери рекламу и баннеры", "auto_apply": True},
+            )
+            assert r_gen.status_code == 200
+            d_gen = r_gen.json()
+            assert any(p["rule_value"] == "doubleclick.net" for p in d_gen["proposals"])
+            r_logs = c_off.get("/api/logs?limit=20", headers=headers)
+            assert r_logs.status_code == 200 and len(r_logs.json()["entries"]) >= 1
+
+            # 6. v0.3.0 Preview plan (does not persist), apply-plan, rules human summary, and abstract test
+            r_prev = c_off.post(
+                "/api/blocking/preview",
+                headers=headers,
+                json={"description": "Убери кликбейт, кринж и политику", "abstract_enabled": True},
+            )
+            assert r_prev.status_code == 200
+            d_prev = r_prev.json()
+            assert "planned_rules" in d_prev
+            assert "abstract_filter" in d_prev
+
+            r_rules_before = c_off.get("/api/rules", headers=headers).json()["rules"]
+            assert not any(r["value"] == "custom-noise.example" for r in r_rules_before)
+
+            r_apply = c_off.post(
+                "/api/blocking/apply-plan",
+                headers=headers,
+                json={
+                    "rules": [
+                        {
+                            "kind": "blocked_domain",
+                            "value": "custom-noise.example",
+                            "reason": "Шумный домен",
+                            "confidence": 0.9,
+                        },
+                        {
+                            "kind": "blocked_keyword",
+                            "value": "кринж-подборка",
+                            "reason": "Кликбейт",
+                            "confidence": 0.85,
+                        },
+                    ],
+                    "abstract_enabled": True,
+                    "description": "Блокируй кликбейт и политику",
+                },
+            )
+            assert r_apply.status_code == 200
+            r_rules_after = c_off.get("/api/rules", headers=headers).json()["rules"]
+            custom_rules = [r for r in r_rules_after if r["value"] == "custom-noise.example"]
+            assert len(custom_rules) == 1
+            assert "human" in custom_rules[0]
+            assert custom_rules[0]["human"]["title"]
+            assert custom_rules[0]["human"]["detail"]
+
+            r_test_abs = c_off.post(
+                "/api/blocking/test-abstract",
+                headers=headers,
+                json={
+                    "text": "Шок! Кринж-подборка и срочная реклама казино",
+                    "app_or_domain": "telegram.exe",
+                    "description": "Блокируй кликбейт и политику",
+                },
+            )
+            assert r_test_abs.status_code == 200
+            assert "verdict" in r_test_abs.json()
+
+
+def test_network_filter_blocks_direct_url_patterns(tmp_env) -> None:
+    cfg = ConfigManager(tmp_env).get_network()
+    svc = NetworkFilterService(
+        config=cfg,
+        core_client=_StubBridge(),
+        signer=PageBridgeTokenSigner(secret="test-secret"),
+        agent_js=b"console.log('ok');",
+        agent_css=b"body{}",
+    )
+
+    flow_doc = _FakeFlow(
+        url="https://video.example/shorts/abc123",
+        host="video.example",
+        path="/shorts/abc123",
+        headers={"Accept": "text/html", "Sec-Fetch-Dest": "document"},
+    )
+    asyncio.run(svc.handle_request(flow_doc))
+    assert flow_doc.response_status == 451
+
+    flow_sub = _FakeFlow(
+        url="https://video.example/reels/xyz",
+        host="video.example",
+        path="/reels/xyz",
+        headers={"Accept": "application/json", "Sec-Fetch-Dest": "empty"},
+    )
+    asyncio.run(svc.handle_request(flow_sub))
+    assert flow_sub.response_status == 204
+
+    flow_ok = _FakeFlow(
+        url="https://video.example/watch?v=123",
+        host="video.example",
+        path="/watch?v=123",
+        headers={"Accept": "text/html", "Sec-Fetch-Dest": "document"},
+    )
+    asyncio.run(svc.handle_request(flow_ok))
+    assert flow_ok.response_status is None
+    assert svc.stats()["url_patterns_blocked"] == 2

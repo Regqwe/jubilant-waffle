@@ -1,0 +1,1120 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>От А до Я: Защита Windows, перехват данных CPU и рендеринг из двоичного кода</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-size: 14px; line-height: 1.55; }
+    .mode-analogies-hidden .analogy-block { display: none; }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    .all-mode .tab-panel { display: block; margin-bottom: 2rem; }
+    .bar-fill { transition: width 350ms ease; }
+    .pixel-cell { transition: transform 120ms ease, outline-color 120ms ease; cursor: pointer; }
+    .pixel-cell:hover { transform: scale(1.08); z-index: 2; }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
+  <div id="app" class="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+
+    <!-- Header & Controls -->
+    <header class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 space-y-4">
+      <div class="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
+        <div class="space-y-2 max-w-3xl">
+          <div class="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-[var(--secondary)] text-[var(--secondary-foreground)] text-xs font-medium border border-[var(--border)]">
+            <span>Интерактивный разбор от А до Я</span>
+            <span aria-hidden="true">•</span>
+            <span>Windows 11 24H2/25H2 · CPU · WDDM 3.2</span>
+          </div>
+          <h1 class="text-xl sm:text-2xl font-bold tracking-tight text-[var(--foreground)]">
+            Защита Windows, перехват данных процессора и рендеринг из двоичного кода в изображение
+          </h1>
+          <p class="text-sm text-[var(--muted-foreground)]">
+            Полный маршрут от нулей и единиц в оперативной памяти до фотонов на матрице монитора — и то, как на каждом участке этого пути устроены наблюдение, перехват и аппаратно-программная оборона.
+          </p>
+        </div>
+
+        <!-- Explanation Mode Switch -->
+        <div class="flex flex-col gap-2 shrink-0 bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-3">
+          <span class="text-xs font-semibold text-[var(--muted-foreground)] uppercase tracking-wide">Режим объяснения</span>
+          <div class="inline-flex rounded-md border border-[var(--border)] bg-[var(--background)] p-0.5 gap-1">
+            <button id="btnModeFull" type="button" class="px-3 py-1.5 rounded text-xs font-medium transition-colors bg-[var(--primary)] text-[var(--primary-foreground)]">
+              С аналогиями + техника
+            </button>
+            <button id="btnModeTech" type="button" class="px-3 py-1.5 rounded text-xs font-medium transition-colors text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+              Только инженерия
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Navigation Tabs -->
+      <nav aria-label="Разделы отчёта" class="flex flex-wrap gap-2 pt-3 border-t border-[var(--card-border)]">
+        <button data-tab="sec0" type="button" class="nav-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--primary)] text-[var(--primary-foreground)]">
+          0. Фундамент (А → Г)
+        </button>
+        <button data-tab="sec1" type="button" class="nav-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--secondary)] text-[var(--secondary-foreground)]">
+          1. Защита Windows (Д → Л)
+        </button>
+        <button data-tab="sec2" type="button" class="nav-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--secondary)] text-[var(--secondary-foreground)]">
+          2. Перехват CPU (М → С)
+        </button>
+        <button data-tab="sec3" type="button" class="nav-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--secondary)] text-[var(--secondary-foreground)]">
+          3. Рендеринг 0 → 7 (Т → Ш)
+        </button>
+        <button data-tab="sec4" type="button" class="nav-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--secondary)] text-[var(--secondary-foreground)]">
+          4. Экран и Глоссарий (Щ → Я)
+        </button>
+        <button id="btnShowAll" type="button" class="ml-auto px-3 py-1.5 rounded-lg text-xs font-semibold border border-[var(--accent)] text-[var(--link)] bg-[var(--content)] hover:opacity-90">
+          Показать всё от А до Я
+        </button>
+      </nav>
+    </header>
+
+    <!-- Main Content -->
+    <main id="panelsContainer" class="space-y-6">
+
+      <!-- SECTION 0: FOUNDATION -->
+      <section id="sec0" class="tab-panel active space-y-5">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 space-y-4">
+          <div class="flex items-center justify-between flex-wrap gap-2 border-b border-[var(--card-border)] pb-3">
+            <h2 class="text-lg font-bold">Раздел 0 (А → Г). Фундамент: биты, CPU, виртуальная память и кольца</h2>
+            <span class="text-xs px-2.5 py-1 rounded bg-[var(--content)] border border-[var(--card-border)] text-[var(--muted-foreground)]">Базовая механика</span>
+          </div>
+
+          <div class="analogy-block bg-[var(--content)] border-l-4 border-[var(--chart-1)] rounded-r-lg p-3.5 text-sm">
+            <strong class="text-[var(--foreground)]">Простыми словами:</strong>
+            <span class="text-[var(--muted-foreground)]">Внутри компьютера нет ни букв, ни окон, ни 3D-миров — есть только электрические состояния «0» и «1». То, станет ли последовательность байтов командой для процессора, паролем или зелёным пикселем, зависит исключительно от того, <em>какой блок схемы</em> и <em>по каким правилам</em> её сейчас читает.</span>
+          </div>
+
+          <!-- Byte Context Switcher -->
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-4 space-y-3">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-semibold">Один и тот же поток байтов — разный смысл в разных блоках</h3>
+                <p class="text-xs text-[var(--muted-foreground)]">Переключайте интерпретатор, чтобы увидеть, как память обретает смысл.</p>
+              </div>
+              <div class="flex flex-wrap gap-1.5">
+                <button type="button" data-byte-mode="cpu" class="byte-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--primary)] text-[var(--primary-foreground)] border border-[var(--border)]">Декодер CPU (x86-64)</button>
+                <button type="button" data-byte-mode="rgba" class="byte-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)]">ROP / Framebuffer (RGBA)</button>
+                <button type="button" data-byte-mode="text" class="byte-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)]">UTF-8 / Данные</button>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 items-center">
+              <div class="bg-[var(--card)] border border-[var(--border)] rounded p-3 font-mono text-xs text-[var(--code-foreground)]">
+                <div class="text-[var(--muted-foreground)] mb-1">Сырые байты в RAM (4 байта = 32 бита):</div>
+                <div class="text-sm font-bold tracking-wider">48 89 E5 C3</div>
+                <div class="mt-1 text-xs text-[var(--muted-foreground)]">01001000 10001001 11100101 11000011</div>
+              </div>
+              <div id="byteReadout" class="bg-[var(--card)] border border-[var(--border)] rounded p-3 text-xs space-y-1"></div>
+            </div>
+          </div>
+
+          <!-- CPU Cycle & Cache Hierarchy -->
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-4 space-y-3">
+              <h3 class="text-sm font-semibold">Конвейер инструкции CPU</h3>
+              <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                <div class="bg-[var(--card)] border border-[var(--border)] rounded p-2.5">
+                  <div class="font-bold text-[var(--chart-1)]">1. Fetch</div>
+                  <div class="text-[var(--muted-foreground)] mt-1">Чтение байтов по адресу <code class="text-[var(--code-foreground)]">RIP</code> из L1i-кэша.</div>
+                </div>
+                <div class="bg-[var(--card)] border border-[var(--border)] rounded p-2.5">
+                  <div class="font-bold text-[var(--chart-2)]">2. Decode</div>
+                  <div class="text-[var(--muted-foreground)] mt-1">Разбор x86 в микрооперации (µops), предсказание переходов.</div>
+                </div>
+                <div class="bg-[var(--card)] border border-[var(--border)] rounded p-2.5">
+                  <div class="font-bold text-[var(--chart-3)]">3. Execute</div>
+                  <div class="text-[var(--muted-foreground)] mt-1">Внеочередное (OoO) исполнение в ALU/FPU/Load-Store.</div>
+                </div>
+                <div class="bg-[var(--card)] border border-[var(--border)] rounded p-2.5">
+                  <div class="font-bold text-[var(--chart-4)]">4. Retire</div>
+                  <div class="text-[var(--muted-foreground)] mt-1">Фиксация результата в регистрах (<code class="text-[var(--code-foreground)]">RAX</code>…) или буфере записи.</div>
+                </div>
+              </div>
+              <p class="text-xs text-[var(--muted-foreground)]">
+                <strong>Критично для безопасности:</strong> между шагами 3 и 4 процессор часто работает <em>спекулятивно</em>. Если ветка предсказана неверно, шаг 4 отменяется, но следы в кэше остаются (см. Раздел 2).
+              </p>
+            </div>
+
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-4 space-y-3">
+              <h3 class="text-sm font-semibold">Иерархия памяти и скорость доступа</h3>
+              <div class="space-y-2 text-xs">
+                <div>
+                  <div class="flex justify-between mb-0.5"><span>Регистры CPU (RAX, XMM, ZMM)</span><span class="font-mono text-[var(--muted-foreground)]">~0.3 нс (1 такт)</span></div>
+                  <div class="h-2 rounded bg-[var(--card)] overflow-hidden"><div class="h-full bg-[var(--chart-1)]" style="width:6%"></div></div>
+                </div>
+                <div>
+                  <div class="flex justify-between mb-0.5"><span>Кэш L1 (32–64 КБ на ядро)</span><span class="font-mono text-[var(--muted-foreground)]">~1 нс (4 такта)</span></div>
+                  <div class="h-2 rounded bg-[var(--card)] overflow-hidden"><div class="h-full bg-[var(--chart-2)]" style="width:14%"></div></div>
+                </div>
+                <div>
+                  <div class="flex justify-between mb-0.5"><span>Кэш L2 / L3 (общий L3 между ядрами)</span><span class="font-mono text-[var(--muted-foreground)]">~4–15 нс (12–45 тактов)</span></div>
+                  <div class="h-2 rounded bg-[var(--card)] overflow-hidden"><div class="h-full bg-[var(--chart-3)]" style="width:36%"></div></div>
+                </div>
+                <div>
+                  <div class="flex justify-between mb-0.5"><span>Оперативная память (DRAM)</span><span class="font-mono text-[var(--muted-foreground)]">~60–100 нс (200+ тактов)</span></div>
+                  <div class="h-2 rounded bg-[var(--card)] overflow-hidden"><div class="h-full bg-[var(--chart-5)]" style="width:100%"></div></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Virtual Memory & Rings -->
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-4 space-y-2.5">
+              <h3 class="text-sm font-semibold">Виртуальная память, MMU и страницы 4 КБ</h3>
+              <p class="text-xs text-[var(--muted-foreground)]">
+                Ни один обычный процесс не видит физическую RAM напрямую. Аппаратный блок <strong>MMU (Memory Management Unit)</strong> через регистр <code class="text-[var(--code-foreground)]">CR3</code> и 4/5-уровневую таблицу страниц переводит виртуальный адрес процесса в физический адрес RAM.
+              </p>
+              <div class="flex flex-wrap gap-2 text-xs font-mono">
+                <span class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--border)]">P (Present)</span>
+                <span class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--border)]">R/W (Запись)</span>
+                <span class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--border)]">U/S (User/Supervisor)</span>
+                <span class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--border)]">NX / XD (Запрет исполнения)</span>
+              </div>
+              <div class="analogy-block text-xs text-[var(--muted-foreground)] pt-1">
+                <strong>Простыми словами:</strong> у каждой программы своя «карта города» (виртуальные адреса), а MMU — диспетчер, который не даёт программе случайно или намеренно заехать на «улицу» чужого процесса.
+              </div>
+            </div>
+
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-4 space-y-2.5">
+              <h3 class="text-sm font-semibold">Лестница колец привилегий (Rings)</h3>
+              <div class="space-y-1.5 text-xs">
+                <div class="flex items-center justify-between bg-[var(--card)] border border-[var(--border)] rounded px-3 py-1.5">
+                  <span><strong>Ring 3</strong> — Приложения и службы (User Mode)</span>
+                  <span class="text-[var(--muted-foreground)]">Только своё VA</span>
+                </div>
+                <div class="flex items-center justify-between bg-[var(--card)] border border-[var(--border)] rounded px-3 py-1.5">
+                  <span><strong>Ring 0</strong> — Ядро ОС (<code class="text-[var(--code-foreground)]">ntoskrnl.exe</code>) и драйверы</span>
+                  <span class="text-[var(--muted-foreground)]">Доступ к VTL0 и I/O</span>
+                </div>
+                <div class="flex items-center justify-between bg-[var(--card)] border border-[var(--border)] rounded px-3 py-1.5">
+                  <span><strong>Ring -1</strong> — Гипервизор (Hyper-V, EPT/NPT)</span>
+                  <span class="text-[var(--muted-foreground)]">Правила для Ring 0</span>
+                </div>
+                <div class="flex items-center justify-between bg-[var(--card)] border border-[var(--border)] rounded px-3 py-1.5">
+                  <span><strong>Ring -2 / -3</strong> — SMM (SMRAM) и Intel CSME / AMD PSP</span>
+                  <span class="text-[var(--muted-foreground)]">Прошивка и SoC</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 1: WINDOWS SECURITY ARCHITECTURE -->
+      <section id="sec1" class="tab-panel space-y-5">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 space-y-4">
+          <div class="flex items-center justify-between flex-wrap gap-2 border-b border-[var(--card-border)] pb-3">
+            <h2 class="text-lg font-bold">Раздел 1 (Д → Л). Архитектура защиты современного Windows (11 24H2 / 25H2)</h2>
+            <span class="text-xs px-2.5 py-1 rounded bg-[var(--content)] border border-[var(--card-border)] text-[var(--link)] font-medium">Парадигма: Assume Kernel Compromise</span>
+          </div>
+
+          <div class="analogy-block bg-[var(--content)] border-l-4 border-[var(--chart-2)] rounded-r-lg p-3.5 text-sm">
+            <strong class="text-[var(--foreground)]">Простыми словами:</strong>
+            <span class="text-[var(--muted-foreground)]">Раньше Windows считала ядро (Ring 0) «неприступной цитаделью». Но уязвимые сторонние драйверы доказали, что стену ядра можно пробить. Поэтому современная Windows построила внутри компьютера <strong>второй, бронированный бункер (VTL1)</strong> под охраной гипервизора: даже если злоумышленник захватит обычное ядро (VTL0), он не сможет ни прочитать пароли, ни подменить код ядра.</span>
+          </div>
+
+          <!-- Interactive 6-Layer Trust Tower -->
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div class="lg:col-span-5 space-y-2">
+              <div class="text-xs font-semibold text-[var(--muted-foreground)] uppercase tracking-wide mb-1">Нажмите на слой башни доверия</div>
+              <button type="button" data-tower="0" class="tower-btn w-full text-left px-3.5 py-2.5 rounded-lg border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-medium transition-colors">
+                1. User Mode: PPL, Administrator Protection, AMSI / ETW-TI
+              </button>
+              <button type="button" data-tower="1" class="tower-btn w-full text-left px-3.5 py-2.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] text-xs font-medium transition-colors">
+                2. VTL0 Normal Kernel: ntoskrnl.exe и KPP (PatchGuard)
+              </button>
+              <button type="button" data-tower="2" class="tower-btn w-full text-left px-3.5 py-2.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] text-xs font-medium transition-colors">
+                3. VTL1 Secure World: securekernel.exe, HVCI (W^X), IUM, Enclaves
+              </button>
+              <button type="button" data-tower="3" class="tower-btn w-full text-left px-3.5 py-2.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] text-xs font-medium transition-colors">
+                4. Гипервизор (Ring -1): Hyper-V и таблицы SLAT (EPT / NPT)
+              </button>
+              <button type="button" data-tower="4" class="tower-btn w-full text-left px-3.5 py-2.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] text-xs font-medium transition-colors">
+                5. Кремний и шины: CET Shadow Stack, SMEP/SMAP, Kernel DMA (IOMMU)
+              </button>
+              <button type="button" data-tower="5" class="tower-btn w-full text-left px-3.5 py-2.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] text-xs font-medium transition-colors">
+                6. Корень доверия: UEFI Secure Boot, TPM 2.0 / Pluton, BitLocker
+              </button>
+            </div>
+
+            <div id="towerDetail" class="lg:col-span-7 bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-3"></div>
+          </div>
+
+          <!-- Visual Diagrams: W^X and CET Shadow Stack -->
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2">
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-4 space-y-2.5">
+              <h3 class="text-sm font-semibold">Как HVCI гарантирует правило W^X (Write XOR Execute)</h3>
+              <p class="text-xs text-[var(--muted-foreground)]">
+                Без HVCI драйвер ядра мог выделить страницу, записать туда код и сразу его выполнить. При включённом HVCI права на физические страницы ядра выдаёт только <strong>VTL1</strong> через EPT:
+              </p>
+              <div class="grid grid-cols-2 gap-2 text-xs">
+                <div class="bg-[var(--card)] border border-[var(--border)] rounded p-2.5">
+                  <div class="font-semibold text-[var(--warning)]">Страница данных (RW, без X)</div>
+                  <div class="text-[var(--muted-foreground)] mt-1">Можно писать и читать, но попытка исполнить отсюда байты вызывает аппаратный <strong>EPT Violation</strong>.</div>
+                </div>
+                <div class="bg-[var(--card)] border border-[var(--border)] rounded p-2.5">
+                  <div class="font-semibold text-[var(--success)]">Страница кода (RX, без W)</div>
+                  <div class="text-[var(--muted-foreground)] mt-1">Становится исполняемой только после проверки цифровой подписи в VTL1. Перезапись заблокирована аппаратно.</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-4 space-y-2.5">
+              <h3 class="text-sm font-semibold">Intel CET / AMD Shadow Stack (User & Kernel-mode)</h3>
+              <p class="text-xs text-[var(--muted-foreground)]">
+                Аппаратный теневой стек защищает от ROP-атак (подмены адреса возврата на обычном стеке):
+              </p>
+              <svg viewBox="0 0 460 120" class="w-full h-auto" role="img" aria-label="Схема работы теневого стека CET">
+                <rect x="8" y="10" width="145" height="98" rx="8" fill="var(--card)" stroke="var(--border)" />
+                <text x="80" y="30" text-anchor="middle" font-size="12" font-weight="bold" fill="var(--foreground)">Обычный стек (RW)</text>
+                <text x="80" y="52" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">Локальные переменные</text>
+                <rect x="20" y="64" width="121" height="28" rx="4" fill="var(--content)" stroke="var(--error)" />
+                <text x="80" y="82" text-anchor="middle" font-size="11" fill="var(--error)">RET: 0xDEAD (подменён!)</text>
+
+                <rect x="307" y="10" width="145" height="98" rx="8" fill="var(--card)" stroke="var(--border)" />
+                <text x="380" y="30" text-anchor="middle" font-size="12" font-weight="bold" fill="var(--foreground)">Shadow Stack (только CPU)</text>
+                <text x="380" y="52" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">Недоступен для MOV</text>
+                <rect x="319" y="64" width="121" height="28" rx="4" fill="var(--content)" stroke="var(--success)" />
+                <text x="380" y="82" text-anchor="middle" font-size="11" fill="var(--success)">RET: 0x7FF6 (эталон)</text>
+
+                <line x1="158" y1="78" x2="210" y2="78" stroke="var(--border)" stroke-width="2" />
+                <line x1="250" y1="78" x2="302" y2="78" stroke="var(--border)" stroke-width="2" />
+                <circle cx="230" cy="78" r="20" fill="var(--content)" stroke="var(--error)" stroke-width="2" />
+                <text x="230" y="82" text-anchor="middle" font-size="12" font-weight="bold" fill="var(--error)">!= #CP</text>
+              </svg>
+              <div class="text-xs text-[var(--muted-foreground)]">При несовпадении адресов на инструкции <code class="text-[var(--code-foreground)]">RET</code> процессор мгновенно генерирует исключение <code class="text-[var(--code-foreground)]">#CP</code> (Control Protection) и завершает процесс или останавливает ядро.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 2: CPU DATA INTERCEPTION -->
+      <section id="sec2" class="tab-panel space-y-5">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 space-y-5">
+          <div class="flex items-center justify-between flex-wrap gap-2 border-b border-[var(--card-border)] pb-3">
+            <h2 class="text-lg font-bold">Раздел 2 (М → С). Как перехватываются и наблюдаются данные процессора</h2>
+            <span class="text-xs px-2.5 py-1 rounded bg-[var(--content)] border border-[var(--card-border)] text-[var(--muted-foreground)]">5 уровней глубины</span>
+          </div>
+
+          <div class="analogy-block bg-[var(--content)] border-l-4 border-[var(--chart-3)] rounded-r-lg p-3.5 text-sm">
+            <strong class="text-[var(--foreground)]">Простыми словами:</strong>
+            <span class="text-[var(--muted-foreground)]">У процессора нельзя просто «поставить прослушку на провода» одной кнопкой — но за его работой можно наблюдать с разных этажей: из программ отладки, через встроенный «чёрный ящик» трассировки внутри самого чипа, со стороны гипервизора, в обход CPU через шину DMA или вообще по «эху» в кэше (микроархитектурным таймингам).</span>
+          </div>
+
+          <!-- 5-Level Inspector -->
+          <div class="space-y-3">
+            <div class="flex flex-wrap gap-2">
+              <button type="button" data-cpu-lvl="0" class="cpu-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]">1. Уровень ОС (Ring 3 / Ring 0)</button>
+              <button type="button" data-cpu-lvl="1" class="cpu-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)]">2. Аппаратная трассировка (Intel PT / JTAG)</button>
+              <button type="button" data-cpu-lvl="2" class="cpu-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)]">3. Гипервизор (Ring -1: EPT / VM-Exit)</button>
+              <button type="button" data-cpu-lvl="3" class="cpu-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)]">4. Шины и прошивки (DMA, SMM, ME/PSP)</button>
+              <button type="button" data-cpu-lvl="4" class="cpu-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)]">5. Микроархитектура (Spectre / MDS / SMT)</button>
+            </div>
+            <div id="cpuLevelDetail" class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-3"></div>
+          </div>
+
+          <!-- Interactive Cache Side-Channel Visualizer -->
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-semibold">Интерактивный симулятор микроархитектурного перехвата (Spectre / Flush+Reload)</h3>
+                <p class="text-xs text-[var(--muted-foreground)]">Как можно узнать чужой байт, даже если MMU запрещает его читать напрямую: через время доступа к кэшу.</p>
+              </div>
+              <div class="flex gap-1.5">
+                <button type="button" data-cache-step="0" class="cache-step-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--primary)] text-[var(--primary-foreground)] border border-[var(--border)]">Шаг 1: Flush</button>
+                <button type="button" data-cache-step="1" class="cache-step-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)]">Шаг 2: Спекуляция</button>
+                <button type="button" data-cache-step="2" class="cache-step-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)]">Шаг 3: Reload (Таймер)</button>
+              </div>
+            </div>
+
+            <div id="cacheStepDesc" class="text-xs text-[var(--muted-foreground)] bg-[var(--card)] border border-[var(--border)] rounded p-3"></div>
+
+            <div class="space-y-2 text-xs">
+              <div class="flex items-center justify-between">
+                <span>Линия зонда <code class="text-[var(--code-foreground)]">probe[0x41 * 4096]</code> (если секрет = 'A')</span>
+                <span id="cacheValA" class="font-mono font-semibold">260 тактов (RAM)</span>
+              </div>
+              <div class="h-3 rounded bg-[var(--card)] border border-[var(--border)] overflow-hidden">
+                <div id="cacheBarA" class="bar-fill h-full bg-[var(--muted-foreground)]" style="width:92%"></div>
+              </div>
+
+              <div class="flex items-center justify-between pt-1">
+                <span>Линия зонда <code class="text-[var(--code-foreground)]">probe[0x42 * 4096]</code> (если секрет = 'B')</span>
+                <span id="cacheValB" class="font-mono font-semibold">255 тактов (RAM)</span>
+              </div>
+              <div class="h-3 rounded bg-[var(--card)] border border-[var(--border)] overflow-hidden">
+                <div id="cacheBarB" class="bar-fill h-full bg-[var(--muted-foreground)]" style="width:90%"></div>
+              </div>
+
+              <div class="flex items-center justify-between pt-1">
+                <span>Линия зонда <code class="text-[var(--code-foreground)]">probe[0x4B * 4096]</code> (если секрет = 'K')</span>
+                <span id="cacheValK" class="font-mono font-semibold">265 тактов (RAM)</span>
+              </div>
+              <div class="h-3 rounded bg-[var(--card)] border border-[var(--border)] overflow-hidden">
+                <div id="cacheBarK" class="bar-fill h-full bg-[var(--muted-foreground)]" style="width:94%"></div>
+              </div>
+            </div>
+            <div class="text-xs text-[var(--muted-foreground)]">
+              <strong>Как защищаются CPU и Windows:</strong> <code class="text-[var(--code-foreground)]">KVA Shadow (KPTI)</code> убирает память ядра из таблиц страниц Ring 3; <code class="text-[var(--code-foreground)]">IBRS / IBPB / STIBP</code> изолируют предсказатель переходов; <code class="text-[var(--code-foreground)]">VERW</code> очищает микроархитектурные буферы при смене контекста.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 3: RENDERING PIPELINE 0 -> 7 -->
+      <section id="sec3" class="tab-panel space-y-5">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 space-y-5">
+          <div class="flex items-center justify-between flex-wrap gap-2 border-b border-[var(--card-border)] pb-3">
+            <h2 class="text-lg font-bold">Раздел 3 (Т → Ш). Рендеринг из двоичного кода в изображение (Слои 0 → 7)</h2>
+            <span class="text-xs px-2.5 py-1 rounded bg-[var(--content)] border border-[var(--card-border)] text-[var(--link)] font-medium">Ключевая точка пикселей: Слой 5 (GPU)</span>
+          </div>
+
+          <div class="analogy-block bg-[var(--content)] border-l-4 border-[var(--chart-4)] rounded-r-lg p-3.5 text-sm">
+            <strong class="text-[var(--foreground)]">Простыми словами:</strong>
+            <span class="text-[var(--muted-foreground)]">Представьте ресторан: CPU (Слои 0–3) — это <strong>шеф-повар, который пишет рецепт на бланке заказов</strong> (Command Buffer), шина PCIe (Слой 4) — <strong>конвейер на кухню</strong>, GPU (Слой 5) — <strong>печь, где по рецепту реально готовят блюдо-пиксели</strong> и кладут на раздачу (Framebuffer), а Display Engine и монитор (Слои 6–7) — <strong>официант и свет лампы, доносящие картинку до глаз</strong>.</span>
+          </div>
+
+          <!-- Interactive 8-Step Pipeline Controls -->
+          <div class="space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap gap-1.5" id="renderStepsBar"></div>
+              <div class="flex gap-1.5 shrink-0">
+                <button id="renderPrev" type="button" class="px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)]">← Назад</button>
+                <button id="renderNext" type="button" class="px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]">Далее →</button>
+              </div>
+            </div>
+
+            <div id="renderStepCard" class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-3"></div>
+          </div>
+
+          <!-- Interactive Rasterization Lab (Layer 5 core visualization) -->
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-semibold">Лаборатория Слоя 5: как математика становится байтами в Framebuffer (VRAM)</h3>
+                <p class="text-xs text-[var(--muted-foreground)]">Нажмите на любую клетку сетки 8×8, чтобы увидеть, какие 4 байта (R, G, B, A) лежат для этого пикселя в видеопамяти.</p>
+              </div>
+              <div class="flex flex-wrap gap-1.5">
+                <button type="button" data-rast-view="both" class="rast-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--primary)] text-[var(--primary-foreground)] border border-[var(--border)]">Треугольник + Сетка</button>
+                <button type="button" data-rast-view="math" class="rast-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)]">Только геометрия</button>
+                <button type="button" data-rast-view="bytes" class="rast-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)]">Карта байтов</button>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+              <div class="md:col-span-6 flex justify-center">
+                <div class="relative bg-[var(--card)] border border-[var(--border)] rounded-lg p-3">
+                  <div id="pixelGrid" class="grid grid-cols-8 gap-1 w-64 h-64"></div>
+                  <svg id="triangleOverlay" viewBox="0 0 80 80" class="pointer-events-none absolute inset-3 w-64 h-64">
+                    <polygon points="40,6 72,70 10,66" fill="none" stroke="var(--warning)" stroke-width="1.8" stroke-dasharray="3 2" />
+                    <circle cx="40" cy="6" r="2.2" fill="var(--warning)" />
+                    <circle cx="72" cy="70" r="2.2" fill="var(--warning)" />
+                    <circle cx="10" cy="66" r="2.2" fill="var(--warning)" />
+                  </svg>
+                </div>
+              </div>
+
+              <div class="md:col-span-6 space-y-3">
+                <div id="pixelInspector" class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3.5 text-xs space-y-2"></div>
+                <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 text-xs text-[var(--muted-foreground)] space-y-1">
+                  <div><strong>Что дальше на Слоях 6 и 7:</strong></div>
+                  <div>1. Display Engine читает эти байты из VRAM построчно (<strong>Scanout</strong>) и кодирует в цифровой поток <strong>HDMI FRL</strong> или <strong>DisplayPort 8b/10b (128b/132b)</strong>.</div>
+                  <div>2. Контроллер монитора (<strong>T-CON</strong>) подаёт числа <code class="text-[var(--code-foreground)]">R, G, B</code> на ЦАП драйверов столбцов, превращая двоичный код цвета в напряжение/ток на субпикселях LCD или OLED.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 4: DISPLAY PROTECTION & GLOSSARY -->
+      <section id="sec4" class="tab-panel space-y-5">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 space-y-5">
+          <div class="flex items-center justify-between flex-wrap gap-2 border-b border-[var(--card-border)] pb-3">
+            <h2 class="text-lg font-bold">Раздел 4 (Щ → Я). Защита экрана от перехвата и Глоссарий терминов</h2>
+            <span class="text-xs px-2.5 py-1 rounded bg-[var(--content)] border border-[var(--card-border)] text-[var(--muted-foreground)]">Пересечение безопасности и графики</span>
+          </div>
+
+          <div class="analogy-block bg-[var(--content)] border-l-4 border-[var(--chart-5)] rounded-r-lg p-3.5 text-sm">
+            <strong class="text-[var(--foreground)]">Простыми словами:</strong>
+            <span class="text-[var(--muted-foreground)]">Раз компьютер сам собирает картинку на каждом слое (DWM → VRAM → кабель), любой из этих слоёв можно попытаться «сфотографировать». Чтобы защитить пароли (UAC) или 4K-фильмы (DRM), Windows прячет открытые пиксели в аппаратный сейф прямо внутри видеокарты и шифрует сам кабель к монитору.</span>
+          </div>
+
+          <!-- 3-Tier Screen Protection Comparator -->
+          <div class="space-y-3">
+            <div class="flex flex-wrap gap-2">
+              <button type="button" data-scr="0" class="scr-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]">Уровень 1: Обычное окно</button>
+              <button type="button" data-scr="1" class="scr-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)]">Уровень 2: SetWindowDisplayAffinity / Secure Desktop</button>
+              <button type="button" data-scr="2" class="scr-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)]">Уровень 3: PMP + PlayReady SL3000 + OPM + HDCP</button>
+            </div>
+            <div id="screenProtectDetail" class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-3"></div>
+          </div>
+
+          <!-- Searchable Glossary -->
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-3">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-semibold">Глоссарий от А до Я</h3>
+                <p class="text-xs text-[var(--muted-foreground)]">Быстрый поиск по ключевым терминам Windows Security, CPU и WDDM 3.2.</p>
+              </div>
+              <input id="glossarySearch" type="search" placeholder="Поиск: HVCI, Intel PT, Scanout, HDCP..." class="w-full sm:w-72 px-3 py-1.5 rounded-lg text-xs bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)] placeholder:text-[var(--placeholder)] focus:outline-none focus:border-[var(--primary)]" />
+            </div>
+            <div id="glossaryGrid" class="grid grid-cols-1 md:grid-cols-2 gap-2.5"></div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      const appEl = document.getElementById('app');
+      const panelsContainer = document.getElementById('panelsContainer');
+      const panels = Array.from(document.querySelectorAll('.tab-panel'));
+      const navBtns = Array.from(document.querySelectorAll('.nav-btn'));
+      const btnShowAll = document.getElementById('btnShowAll');
+      const btnModeFull = document.getElementById('btnModeFull');
+      const btnModeTech = document.getElementById('btnModeTech');
+
+      let showAll = false;
+      let activeTab = 'sec0';
+
+      function setExplanationMode(techOnly) {
+        if (techOnly) {
+          appEl.classList.add('mode-analogies-hidden');
+          btnModeTech.className = 'px-3 py-1.5 rounded text-xs font-medium transition-colors bg-[var(--primary)] text-[var(--primary-foreground)]';
+          btnModeFull.className = 'px-3 py-1.5 rounded text-xs font-medium transition-colors text-[var(--muted-foreground)] hover:text-[var(--foreground)]';
+        } else {
+          appEl.classList.remove('mode-analogies-hidden');
+          btnModeFull.className = 'px-3 py-1.5 rounded text-xs font-medium transition-colors bg-[var(--primary)] text-[var(--primary-foreground)]';
+          btnModeTech.className = 'px-3 py-1.5 rounded text-xs font-medium transition-colors text-[var(--muted-foreground)] hover:text-[var(--foreground)]';
+        }
+      }
+
+      btnModeFull.addEventListener('click', () => setExplanationMode(false));
+      btnModeTech.addEventListener('click', () => setExplanationMode(true));
+
+      function updateTabsUI() {
+        if (showAll) {
+          panelsContainer.classList.add('all-mode');
+          btnShowAll.textContent = 'Режим по разделам';
+          navBtns.forEach(b => {
+            b.className = 'nav-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--secondary)] text-[var(--secondary-foreground)]';
+          });
+        } else {
+          panelsContainer.classList.remove('all-mode');
+          btnShowAll.textContent = 'Показать всё от А до Я';
+          panels.forEach(p => p.classList.toggle('active', p.id === activeTab));
+          navBtns.forEach(b => {
+            const isActive = b.dataset.tab === activeTab;
+            b.className = isActive
+              ? 'nav-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]'
+              : 'nav-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--secondary)] text-[var(--secondary-foreground)]';
+          });
+        }
+      }
+
+      navBtns.forEach(btn => {
+        btn.addEventListener('click', () => {
+          showAll = false;
+          activeTab = btn.dataset.tab;
+          updateTabsUI();
+        });
+      });
+
+      btnShowAll.addEventListener('click', () => {
+        showAll = !showAll;
+        updateTabsUI();
+      });
+
+      // --- Section 0: Byte Context Switcher ---
+      const byteDescriptions = {
+        cpu: {
+          title: 'Декодер инструкций CPU (x86-64)',
+          meaning: '48 89 E5 → mov rbp, rsp; C3 → ret',
+          detail: 'Процессор читает эти байты из страницы с флагом Execute (X) по адресу регистра RIP и преобразует в микрооперации создания кадра стека и возврата из функции.'
+        },
+        rgba: {
+          title: 'Блок ROP / Framebuffer (формат R8G8B8A8)',
+          meaning: 'R = 72 (0x48), G = 137 (0x89), B = 229 (0xE5), A = 195 (0xC3)',
+          detail: 'Видеоконтроллер (Scanout) интерпретирует те же самые 32 бита в VRAM как один полупрозрачный ярко-голубой пиксель на экране монитора.'
+        },
+        text: {
+          title: 'Строка / числовые данные (Data Page, без флага X)',
+          meaning: 'ASCII/UTF-8 символы "H", непечатаемые байты или целое число 0xC3E58948',
+          detail: 'Если программа попытается передать управление (JMP/CALL) на страницу с флагом NX/XD (без права исполнения), CPU вызовет исключение #PF (защита DEP/W^X).'
+        }
+      };
+
+      const byteReadout = document.getElementById('byteReadout');
+      const byteBtns = Array.from(document.querySelectorAll('.byte-btn'));
+      function renderByteMode(mode) {
+        const d = byteDescriptions[mode];
+        byteReadout.innerHTML = `
+          <div class="font-semibold text-[var(--foreground)]">${d.title}</div>
+          <div class="font-mono text-[var(--link)]">${d.meaning}</div>
+          <div class="text-[var(--muted-foreground)]">${d.detail}</div>
+        `;
+        byteBtns.forEach(b => {
+          const active = b.dataset.byteMode === mode;
+          b.className = active
+            ? 'byte-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--primary)] text-[var(--primary-foreground)] border border-[var(--border)]'
+            : 'byte-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)]';
+        });
+      }
+      byteBtns.forEach(b => b.addEventListener('click', () => renderByteMode(b.dataset.byteMode)));
+      renderByteMode('cpu');
+
+      // --- Section 1: Windows Trust Tower ---
+      const towerLayers = [
+        {
+          title: '1. User Mode: PPL, Administrator Protection, AMSI / ETW-TI',
+          analogy: 'Охранник на входе в офис не даёт даже «начальнику отдела» без разового пропуска зайти в архив бухгалтерии или подделать подпись антивируса.',
+          mechanics: 'PPL (Protected Process Light) ограничивает операции OpenProcess / ReadProcessMemory / WriteProcessMemory по уровню подписи (WinTcb, Lsa, Antimalware). Administrator Protection в Windows 11 24H2/25H2 держит администратора с обычным токеном и выдаёт права JIT-повышения только через Windows Hello.',
+          protects: 'Защищает lsass.exe, службы EDR/AV от инжекта и дампа памяти; не даёт фоновому ПО незаметно унаследовать админ-токен.',
+          bypassReaction: 'Попытка процесса с правами Admin открыть дескриптор PPL с PROCESS_VM_READ отклоняется ядром с кодом STATUS_ACCESS_DENIED.'
+        },
+        {
+          title: '2. VTL0 Normal Kernel: ntoskrnl.exe и KPP (PatchGuard)',
+          analogy: 'Внутренний ревизор обычного этажа, который каждые несколько минут сверяет замки, журналы и маршруты эвакуации с эталоном.',
+          mechanics: 'KPP периодически в случайном порядке проверяет целостность критических структур ядра VTL0: SSDT, IDT, GDT, ключевые MSR (LSTAR), таблицы диспетчеризации и код ntoskrnl.exe.',
+          protects: 'Предотвращает установку классических ядерных руткитов и перехват системных вызовов путём патчинга памяти ядра.',
+          bypassReaction: 'При обнаружении изменённого байта или подменённого указателя KPP вызывает немедленный BugCheck (BSOD) CRITICAL_STRUCTURE_CORRUPTION.'
+        },
+        {
+          title: '3. VTL1 Secure World: securekernel.exe, HVCI (W^X), IUM, Enclaves',
+          analogy: 'Автономный бронированный бункер этажом ниже, куда нельзя прорубить дверь даже с ключами от всего верхнего здания.',
+          mechanics: 'Minimalist Secure Kernel (securekernel.exe) работает без сетевого и файлового стека. HVCI проверяет подписи всех драйверов внутри VTL1 и принудительно разделяет память на RW (неисполняемую) и RX (недоступную для записи). В IUM-процессе LsaIso.exe хранятся секреты Credential Guard.',
+          protects: 'Учётные данные (NTLM/Kerberos), целостность кода ядра (W^X), изолированные анклавы (VBS Enclaves).',
+          bypassReaction: 'Даже скомпрометированный драйвер Ring 0 в VTL0 при попытке записать шеллкод в исполняемую страницу получает отказ на уровне EPT (VM-Exit).'
+        },
+        {
+          title: '4. Гипервизор (Ring -1): Hyper-V и SLAT (EPT / NPT)',
+          analogy: 'Диспетчер фундамента, который рисует карту разрешённых физических комнат отдельно для каждого мира.',
+          mechanics: 'Hyper-V управляет таблицами трансляции второго уровня SLAT (Intel EPT / AMD NPT). Физические страницы, выделенные под VTL1, просто не отображены в таблицах EPT для VTL0.',
+          protects: 'Границу между VTL0 и VTL1, таблицы страниц, регистры управления и контроль привилегированных инструкций.',
+          bypassReaction: 'Любое прямое обращение из VTL0 к физическому адресу VTL1 вызывает аппаратный EPT Violation (переход в гипервизор) и блокируется.'
+        },
+        {
+          title: '5. Кремний и шины: CET Shadow Stack, SMEP/SMAP, Kernel DMA (IOMMU)',
+          analogy: 'Физические турникеты в стенах и досмотр грузов на рампе, чтобы ни один внешний грузовик (Thunderbolt) не заехал в хранилище напрямую.',
+          mechanics: 'Intel CET / AMD Shadow Stack дублируют адреса возврата в защищённом теневом стеке (включая Kernel-mode Hardware-enforced Stack Protection). SMEP/SMAP запрещают ядру исполнять или произвольно читать память User Mode. IOMMU (VT-d / AMD-Vi) ограничивает DMA внешних устройств PCIe/USB4.',
+          protects: 'Поток управления от ROP-атак и физическую RAM от аппаратных DMA-устройств.',
+          bypassReaction: 'Подмена адреса возврата вызывает исключение #CP, а неавторизованный DMA-запрос с внешней шины отбрасывается контроллером IOMMU.'
+        },
+        {
+          title: '6. Корень доверия загрузки: UEFI Secure Boot, TPM 2.0 / Pluton, BitLocker',
+          analogy: 'Опечатанный сейф с эталонными ключами, впаянный прямо в фундамент здания: если дверь перекрасили ночью, сейф утром не откроет ключи от дисков.',
+          mechanics: 'UEFI проверяет подпись загрузчика, Measured Boot записывает криптографические хэши каждого этапа (BIOS → BootMgr → Kernel → ELAM) в регистры PCR внутри TPM 2.0 или встроенного в кристалл CPU сопроцессора Microsoft Pluton.',
+          protects: 'Систему от буткитов (модификации загрузчика до старта ОС) и физического снятия ключей с шины LPC/SPI.',
+          bypassReaction: 'При изменении цепочки загрузки PCR не совпадают с политикой, и BitLocker требует ключ восстановления вместо автоматической расшифровки.'
+        }
+      ];
+
+      const towerDetail = document.getElementById('towerDetail');
+      const towerBtns = Array.from(document.querySelectorAll('.tower-btn'));
+      function renderTower(idx) {
+        const l = towerLayers[idx];
+        towerDetail.innerHTML = `
+          <div class="text-sm font-bold text-[var(--foreground)]">${l.title}</div>
+          <div class="analogy-block bg-[var(--card)] border-l-4 border-[var(--chart-2)] rounded-r p-3 text-xs text-[var(--muted-foreground)]">
+            <strong class="text-[var(--foreground)]">Аналогия:</strong> ${l.analogy}
+          </div>
+          <div class="space-y-2 text-xs">
+            <div><strong class="text-[var(--foreground)]">Инженерная механика:</strong> <span class="text-[var(--muted-foreground)]">${l.mechanics}</span></div>
+            <div><strong class="text-[var(--foreground)]">Что защищает:</strong> <span class="text-[var(--muted-foreground)]">${l.protects}</span></div>
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded p-2.5">
+              <strong class="text-[var(--link)]">Сценарий атаки и реакция Windows:</strong>
+              <span class="text-[var(--muted-foreground)]">${l.bypassReaction}</span>
+            </div>
+          </div>
+        `;
+        towerBtns.forEach((b, i) => {
+          b.className = i === idx
+            ? 'tower-btn w-full text-left px-3.5 py-2.5 rounded-lg border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-medium transition-colors'
+            : 'tower-btn w-full text-left px-3.5 py-2.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] text-xs font-medium transition-colors';
+        });
+      }
+      towerBtns.forEach(b => b.addEventListener('click', () => renderTower(Number(b.dataset.tower))));
+      renderTower(0);
+
+      // --- Section 2: CPU Interception Levels ---
+      const cpuLevels = [
+        {
+          title: 'Уровень 1. Программный слой и ОС (Ring 3 / Ring 0)',
+          analogy: 'Подключение к служебному журналу программы или установка «закладок» на звонки секретарю внутри одного здания.',
+          mechanism: 'Debug API (ReadProcessMemory, SetThreadContext), аппаратные регистры отладки DR0–DR3 + DR7 (генерируют исключение #DB при обращении к адресу), трассировка ETW, ядерные коллбэки (ObRegisterCallbacks, PsSetCreateProcessNotifyRoutine). Ранее также применялся хукинг таблиц SSDT/IDT и MSR IA32_LSTAR.',
+          visible: 'Регистры потока, виртуальная память процесса, переключения контекста, системные вызовы и загрузка модулей.',
+          defense: 'PPL блокирует отладку защищённых процессов; KPP (PatchGuard) вызывает BSOD при патчинге структур VTL0; HVCI (W^X) запрещает запись в исполняемые страницы ядра.'
+        },
+        {
+          title: 'Уровень 2. Аппаратная трассировка CPU (Intel PT, PMU, JTAG/DCI)',
+          analogy: 'Встроенный в двигатель самолёта «чёрный ящик», который фиксирует каждый поворот руля на скорости работы мотора.',
+          mechanism: 'Intel Processor Trace (Intel PT) аппаратно сжимает пакеты потока управления (взятые/не взятые переходы, адреса косвенных CALL/JMP) и пишет их напрямую в физическую память через таблицу ToPA (Table of Physical Addresses). PMU считает кэш-промахи, а JTAG / Intel DCI позволяют аппаратно останавливать ядра CPU.',
+          visible: 'Точный граф исполнения инструкций с минимальным замедлением; при ветвлении по секретам (например, в криптографии) позволяет восстанавливать ключи.',
+          defense: 'Доступ к MSR IA32_RTIT_* закрыт от Ring 3 и изолирован гипервизором от недоверенных гостевых ВМ; на серийных платах JTAG/DCI отключены перемычками (fuses) и Boot Guard.'
+        },
+        {
+          title: 'Уровень 3. Гипервизор (Ring -1: VM-Exit и EPT/NPT Hooking)',
+          analogy: 'Наблюдатель из диспетчерской башни, который может сделать пол невидимым или ставить ловушки на любую дверь в виртуальной машине.',
+          mechanism: 'При наступлении заданных событий (чтение CR3, доступ к MSR, CPUID) процессор выполняет VM-Exit в гипервизор. Через EPT/NPT Hooking гипервизор разделяет права Read/Write/Execute на страницах по 4 КБ (например, страница Execute-Only): чтение или запись вызывают EPT Violation и передают гипервизору полный контекст CPU (техника VMI).',
+          visible: 'Полный контроль над памятью и регистрами VTL0 / гостевой ВМ без изменения самого гостевого кода.',
+          defense: 'VTL1 защищён гипервизором от VTL0; в облачных средах, где гипервизор сам не считается доверенным, используются Intel TDX и AMD SEV-SNP (аппаратное шифрование памяти ВМ и защита регистров при VM-Exit).'
+        },
+        {
+          title: 'Уровень 4. Шины, скрытые прошивки и физика (DMA, SMM, ME/PSP)',
+          analogy: 'Проникновение в банк через вентиляционную шахту в обход охраны и проходной (процессора).',
+          mechanism: 'Устройства на PCIe / Thunderbolt / USB4 могут обращаться к RAM напрямую через DMA в обход ядер CPU. Режим SMM (Ring -2) по сигналу SMI сохраняет регистры CPU в SMRAM. Независимые контроллеры Intel CSME и AMD PSP (Ring -3) управляют платформой в обход ОС. Физически возможны перехват шины DRAM или Cold Boot.',
+          visible: 'Сырая физическая оперативная память (ключи, буферы, структуры ядра) и полное состояние CPU при входе в SMM.',
+          defense: 'IOMMU (Intel VT-d / AMD-Vi) и Kernel DMA Protection блокируют неавторизованный DMA; SMRAM Lock и BIOS Guard защищают Ring -2; Intel TME / AMD SME шифруют всю физическую DRAM на лету.'
+        },
+        {
+          title: 'Уровень 5. Микроархитектурные сторонние каналы (Spectre, Meltdown, MDS, SMT)',
+          analogy: 'Нельзя заглянуть в закрытую комнату, но можно послушать шаги за дверью или потрогать тёплую чашку после выхода человека.',
+          mechanism: 'Внеочередное и спекулятивное исполнение (Spectre/Meltdown), а также общие внутренние буферы (MDS / ZombieLoad / Downfall / Zenbleed: Line Fill Buffers, Store Buffers, регистры) и общий кэш между потоками SMT оставляют временные следы. Атакующий измеряет время доступа к кэшу в тактах (Flush+Reload, Prime+Probe) и вычисляет секрет.',
+          visible: 'Косвенное побайтовое восстановление данных из чужих адресных пространств или соседних потоков/ВМ без прямого чтения.',
+          defense: 'KVA Shadow (KPTI) в Windows, барьеры предсказаний (IBRS, IBPB, STIBP), Retpoline, очистка внутренних буферов инструкцией VERW, обновления микрокода и Core Scheduling / отключение SMT.'
+        }
+      ];
+
+      const cpuLevelDetail = document.getElementById('cpuLevelDetail');
+      const cpuBtns = Array.from(document.querySelectorAll('.cpu-btn'));
+      function renderCpuLevel(idx) {
+        const l = cpuLevels[idx];
+        cpuLevelDetail.innerHTML = `
+          <div class="text-sm font-bold text-[var(--foreground)]">${l.title}</div>
+          <div class="analogy-block bg-[var(--card)] border-l-4 border-[var(--chart-3)] rounded-r p-3 text-xs text-[var(--muted-foreground)]">
+            <strong class="text-[var(--foreground)]">Аналогия:</strong> ${l.analogy}
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded p-3">
+              <div class="font-semibold text-[var(--foreground)] mb-1">Механизм перехвата</div>
+              <div class="text-[var(--muted-foreground)]">${l.mechanism}</div>
+            </div>
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded p-3">
+              <div class="font-semibold text-[var(--foreground)] mb-1">Какие данные видны</div>
+              <div class="text-[var(--muted-foreground)]">${l.visible}</div>
+            </div>
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded p-3">
+              <div class="font-semibold text-[var(--success)] mb-1">Защита Windows и CPU</div>
+              <div class="text-[var(--muted-foreground)]">${l.defense}</div>
+            </div>
+          </div>
+        `;
+        cpuBtns.forEach((b, i) => {
+          b.className = i === idx
+            ? 'cpu-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]'
+            : 'cpu-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)]';
+        });
+      }
+      cpuBtns.forEach(b => b.addEventListener('click', () => renderCpuLevel(Number(b.dataset.cpuLvl))));
+      renderCpuLevel(0);
+
+      // --- Section 2: Cache Timing Visualizer ---
+      const cacheSteps = [
+        {
+          desc: '<strong>Шаг 1 (Flush):</strong> Атакующий процесс очищает из кэша все 256 страниц массива-зонда <code class="text-[var(--code-foreground)]">probe[0..255 * 4096]</code> инструкцией <code class="text-[var(--code-foreground)]">CLFLUSH</code>. Сейчас обращение к любой из них займёт ~250 тактов (чтение из медленной RAM).',
+          a: { text: '260 тактов (RAM Miss)', w: '92%', color: 'var(--muted-foreground)' },
+          b: { text: '255 тактов (RAM Miss)', w: '90%', color: 'var(--muted-foreground)' },
+          k: { text: '265 тактов (RAM Miss)', w: '94%', color: 'var(--muted-foreground)' }
+        },
+        {
+          desc: '<strong>Шаг 2 (Спекулятивное исполнение):</strong> Процессор ошибочно (до завершения проверки границ) спекулятивно читает секретный байт <code class="text-[var(--code-foreground)]">secret = 0x4B (\'K\')</code> и обращается по адресу <code class="text-[var(--code-foreground)]">probe[secret * 4096]</code>. Архитектурно результат отменяется, но линия для <code class="text-[var(--code-foreground)]">0x4B</code> уже загрузилась в быстрый кэш L1!',
+          a: { text: 'Остаётся в RAM (~260 тактов)', w: '92%', color: 'var(--muted-foreground)' },
+          b: { text: 'Остаётся в RAM (~255 тактов)', w: '90%', color: 'var(--muted-foreground)' },
+          k: { text: 'Загружена в L1-кэш! (~38 тактов)', w: '16%', color: 'var(--chart-1)' }
+        },
+        {
+          desc: '<strong>Шаг 3 (Reload + Таймер RDTSC):</strong> Атакующий по очереди читает все 256 элементов <code class="text-[var(--code-foreground)]">probe[]</code> и замеряет такты. Слот <code class="text-[var(--code-foreground)]">0x4B</code> отвечает в 6–7 раз быстрее остальных — так без единого прямого чтения раскрывается секретный символ <code class="text-[var(--code-foreground)]">\'K\'</code>.',
+          a: { text: '260 тактов — мимо', w: '92%', color: 'var(--muted-foreground)' },
+          b: { text: '255 тактов — мимо', w: '90%', color: 'var(--muted-foreground)' },
+          k: { text: '38 тактов (L1 Hit) → Секрет = \'K\'!', w: '16%', color: 'var(--error)' }
+        }
+      ];
+
+      const cacheStepBtns = Array.from(document.querySelectorAll('.cache-step-btn'));
+      const cacheStepDesc = document.getElementById('cacheStepDesc');
+      const cacheValA = document.getElementById('cacheValA');
+      const cacheValB = document.getElementById('cacheValB');
+      const cacheValK = document.getElementById('cacheValK');
+      const cacheBarA = document.getElementById('cacheBarA');
+      const cacheBarB = document.getElementById('cacheBarB');
+      const cacheBarK = document.getElementById('cacheBarK');
+
+      function renderCacheStep(idx) {
+        const s = cacheSteps[idx];
+        cacheStepDesc.innerHTML = s.desc;
+        cacheValA.textContent = s.a.text;
+        cacheValB.textContent = s.b.text;
+        cacheValK.textContent = s.k.text;
+        cacheBarA.style.width = s.a.w; cacheBarA.style.backgroundColor = s.a.color;
+        cacheBarB.style.width = s.b.w; cacheBarB.style.backgroundColor = s.b.color;
+        cacheBarK.style.width = s.k.w; cacheBarK.style.backgroundColor = s.k.color;
+        cacheStepBtns.forEach((b, i) => {
+          b.className = i === idx
+            ? 'cache-step-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--primary)] text-[var(--primary-foreground)] border border-[var(--border)]'
+            : 'cache-step-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)]';
+        });
+      }
+      cacheStepBtns.forEach(b => b.addEventListener('click', () => renderCacheStep(Number(b.dataset.cacheStep))));
+      renderCacheStep(0);
+
+      // --- Section 3: 8-Stage Rendering Pipeline ---
+      const renderStages = [
+        {
+          short: '0. RAM / Код',
+          title: 'Слой 0. Двоичный код и ресурсы в RAM (CPU)',
+          analogy: 'В кладовой лежат чертёж, краски и список действий, но картины ещё нет.',
+          input: 'Скомпилированный .exe (машинный код x86-64 / ARM64)',
+          process: 'CPU исполняет логику приложения, вычисляет физику, матрицы камер и подготавливает буферы вершин (float32), текстуры (BC1–BC7) и промежуточный байткод шейдеров (DXIL для DirectX 12 или SPIR-V для Vulkan).',
+          output: 'Структуры сцены и байткод шейдеров в оперативной памяти.'
+        },
+        {
+          short: '1. API + UMD',
+          title: 'Слой 1. Графические API и User-Mode Driver (UMD)',
+          analogy: 'Переводчик превращает общие пожелания заказчика на язык, понятный конкретному станку (NVIDIA / AMD / Intel).',
+          input: 'Вызовы Direct3D 12 / Vulkan / Direct2D и байткод DXIL/SPIR-V',
+          process: 'Пользовательская DLL-драйвер (UMD) компилирует промежуточный байткод шейдеров в нативный машинный код GPU ISA и упаковывает вызовы Draw/Dispatch в бинарный командный буфер (Command Buffer).',
+          output: 'Бинарные командные буферы и шейдеры в GPU ISA.'
+        },
+        {
+          short: '2. DWM / DirectComp',
+          title: 'Слой 2. Композитинг ОС: DirectComposition и DWM (dwm.exe)',
+          analogy: 'Верстальщик складывает вырезки разных окон, тени и полупрозрачное стекло на общий лист.',
+          input: 'Готовые поверхности окон (Swap Chain) из разных приложений',
+          process: 'DirectComposition собирает визуальные деревья, а DWM (dwm.exe) объединяет окна с учётом прозрачности (Mica/Acrylic), теней и DPI. Для игр и видео в режиме MPO (Multi-Plane Overlays) слои остаются раздельными для аппаратного наложения.',
+          output: 'Сцена рабочего стола или набор независимых MPO-слоёв.'
+        },
+        {
+          short: '3. dxgkrnl / WDDM 3.2',
+          title: 'Слой 3. Графическое ядро Windows: dxgkrnl.sys и WDDM 3.2 (Ring 0)',
+          analogy: 'Диспетчер аэропорта распределяет взлётные полосы между разными авиакомпаниями (приложениями), чтобы они не столкнулись.',
+          input: 'Вызов D3DKMTPresent и командные буферы от UMD / DWM',
+          process: 'dxgkrnl.sys и dxgmms2.sys через VidMm (управление видеопамятью), VidSch / HAGS (планирование очередей GPU) и VidPN (топология экранов) валидируют доступ и передают задачу Kernel-Mode Driver (KMD) вендора.',
+          output: 'Проверенные дескрипторы задач в очередях ядра и KMD.'
+        },
+        {
+          short: '4. PCIe / DMA',
+          title: 'Слой 4. Аппаратная шина (PCIe, MMIO Doorbell, DMA)',
+          analogy: 'Ядро жмёт на звонок у двери кухни (MMIO Doorbell), а повар сам забирает продукты со склада по конвейеру (DMA).',
+          input: 'Кольцевые буферы дескрипторов и запись в MMIO-регистр GPU',
+          process: 'KMD/HAGS уведомляет видеокарту через MMIO-регистр. DMA-контроллер видеокарты (под контролем IOMMU) считывает бинарные командные буферы, геометрию и текстуры по шине PCIe в видеопамять VRAM.',
+          output: 'Команды, геометрия и текстуры размещены в локальной VRAM (или общей памяти APU).'
+        },
+        {
+          short: '5. GPU (Пиксели!)',
+          title: 'Слой 5. Графический конвейер GPU — точка рождения пикселей',
+          analogy: 'Здесь рецепт наконец превращается в реальное изображение: треугольники разрезаются на квадратные клетки сетки и закрашиваются.',
+          input: 'Command Buffer + GPU ISA шейдеры + вершины/текстуры в VRAM',
+          process: 'Command Processor запускает Vertex/Mesh-шейдеры на ядрах GPU → Растеризатор переводит геометрию в дискретную сетку фрагментов → Pixel/Fragment-шейдеры (и RT-ядра) считают цвет → блоки ROP проверяют Z-буфер и записывают итоговые числа RGBA8 / FP16 в Framebuffer.',
+          output: 'Готовая двумерная битовая карта кадра (Framebuffer) в VRAM.'
+        },
+        {
+          short: '6. Scanout + Кабель',
+          title: 'Слой 6. Display Engine (Scanout) и цифровой видеоинтерфейс',
+          analogy: 'Скоростной сканер построчно считывает готовую матрицу чисел и отправляет её по проводам с 60–240 раз в секунду.',
+          input: 'Активный Framebuffer (и слои MPO) в VRAM',
+          process: 'Display Controller построчно читает пиксели (Scanout), применяет LUT/HDR и при необходимости шифрование HDCP 2.2/2.3, после чего сериализует поток в пакеты HDMI (TMDS/FRL) или DisplayPort (8b/10b, 128b/132b UHBR).',
+          output: 'Высокочастотный цифровой видеосигнал в кабеле HDMI / DisplayPort.'
+        },
+        {
+          short: '7. Монитор (Свет)',
+          title: 'Слой 7. Монитор: T-CON, ЦАП и физические фотоны',
+          analogy: 'Двоичное число цвета (например, 229) превращается в конкретное напряжение в вольтах на крошечной ячейке экрана.',
+          input: 'Цифровой поток HDMI / DisplayPort на входе монитора',
+          process: 'Контроллер T-CON расшифровывает HDCP (если включено) и синхронизирует строки/столбцы. Gate- и Source-драйверы матрицы через ЦАП переводят биты каналов R, G, B в аналоговое напряжение/ток: в LCD оно поворачивает жидкие кристаллы перед подсветкой, а в OLED заставляет светиться сами светодиоды.',
+          output: 'Физические световые волны (фотоны), которые видит глаз человека.'
+        }
+      ];
+
+      let currentRenderIdx = 5;
+      const renderStepsBar = document.getElementById('renderStepsBar');
+      const renderStepCard = document.getElementById('renderStepCard');
+      const renderPrev = document.getElementById('renderPrev');
+      const renderNext = document.getElementById('renderNext');
+
+      renderStages.forEach((st, i) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = st.short;
+        b.className = 'rstage-btn px-2.5 py-1.5 rounded-lg text-xs font-medium border';
+        b.addEventListener('click', () => { currentRenderIdx = i; updateRenderStage(); });
+        renderStepsBar.appendChild(b);
+      });
+
+      function updateRenderStage() {
+        const st = renderStages[currentRenderIdx];
+        const btns = Array.from(renderStepsBar.querySelectorAll('.rstage-btn'));
+        btns.forEach((b, i) => {
+          b.className = i === currentRenderIdx
+            ? 'rstage-btn px-2.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]'
+            : 'rstage-btn px-2.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)]';
+        });
+        renderStepCard.innerHTML = `
+          <div class="flex items-center justify-between flex-wrap gap-2">
+            <div class="text-sm font-bold text-[var(--foreground)]">${st.title}</div>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">Этап ${currentRenderIdx + 1} из ${renderStages.length}</span>
+          </div>
+          <div class="analogy-block bg-[var(--card)] border-l-4 border-[var(--chart-4)] rounded-r p-3 text-xs text-[var(--muted-foreground)]">
+            <strong class="text-[var(--foreground)]">Аналогия:</strong> ${st.analogy}
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded p-3">
+              <div class="font-semibold text-[var(--muted-foreground)] mb-1">Вход на уровень</div>
+              <div class="text-[var(--foreground)]">${st.input}</div>
+            </div>
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded p-3">
+              <div class="font-semibold text-[var(--link)] mb-1">Что происходит</div>
+              <div class="text-[var(--muted-foreground)]">${st.process}</div>
+            </div>
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded p-3">
+              <div class="font-semibold text-[var(--success)] mb-1">Выход уровня</div>
+              <div class="text-[var(--foreground)]">${st.output}</div>
+            </div>
+          </div>
+        `;
+        renderPrev.disabled = currentRenderIdx === 0;
+        renderNext.disabled = currentRenderIdx === renderStages.length - 1;
+        renderPrev.style.opacity = renderPrev.disabled ? '0.45' : '1';
+        renderNext.style.opacity = renderNext.disabled ? '0.45' : '1';
+      }
+
+      renderPrev.addEventListener('click', () => {
+        if (currentRenderIdx > 0) { currentRenderIdx--; updateRenderStage(); }
+      });
+      renderNext.addEventListener('click', () => {
+        if (currentRenderIdx < renderStages.length - 1) { currentRenderIdx++; updateRenderStage(); }
+      });
+      updateRenderStage();
+
+      // --- Section 3: Interactive Rasterization Lab (8x8 grid) ---
+      const pixelGrid = document.getElementById('pixelGrid');
+      const triangleOverlay = document.getElementById('triangleOverlay');
+      const pixelInspector = document.getElementById('pixelInspector');
+      const rastBtns = Array.from(document.querySelectorAll('.rast-btn'));
+      let rastView = 'both';
+      let selectedPixel = { x: 4, y: 4 };
+
+      function pointInTriangle(px, py, ax, ay, bx, by, cx, cy) {
+        const area = (x1, y1, x2, y2, x3, y3) => (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2));
+        const a0 = Math.abs(area(ax, ay, bx, by, cx, cy));
+        const a1 = Math.abs(area(px, py, bx, by, cx, cy));
+        const a2 = Math.abs(area(ax, ay, px, py, cx, cy));
+        const a3 = Math.abs(area(ax, ay, bx, by, px, py));
+        return Math.abs(a0 - (a1 + a2 + a3)) < 0.01;
+      }
+
+      const gridData = [];
+      for (let y = 0; y < 8; y++) {
+        for (let x = 0; x < 8; x++) {
+          const cx = x * 10 + 5;
+          const cy = y * 10 + 5;
+          const inside = pointInTriangle(cx, cy, 40, 6, 72, 70, 10, 66);
+          const r = inside ? Math.min(255, 45 + y * 22) : 20;
+          const g = inside ? Math.min(255, 130 + x * 14) : 24;
+          const b = inside ? 235 : 32;
+          gridData.push({ x, y, inside, r, g, b, a: 255 });
+        }
+      }
+
+      function toHex(n) { return n.toString(16).toUpperCase().padStart(2, '0'); }
+
+      function renderPixelGrid() {
+        pixelGrid.innerHTML = '';
+        triangleOverlay.style.display = rastView === 'bytes' ? 'none' : 'block';
+        gridData.forEach(p => {
+          const cell = document.createElement('button');
+          cell.type = 'button';
+          cell.className = 'pixel-cell rounded-sm border text-xs flex items-center justify-center font-mono';
+          const isSel = p.x === selectedPixel.x && p.y === selectedPixel.y;
+          cell.style.borderColor = isSel ? 'var(--warning)' : 'var(--border)';
+          cell.style.outline = isSel ? '2px solid var(--warning)' : 'none';
+
+          if (rastView === 'math') {
+            cell.style.backgroundColor = 'var(--content)';
+            cell.textContent = '';
+          } else if (rastView === 'both') {
+            cell.style.backgroundColor = p.inside ? `rgb(${p.r}, ${p.g}, ${p.b})` : 'var(--content)';
+            cell.textContent = '';
+          } else {
+            cell.style.backgroundColor = p.inside ? 'var(--content)' : 'var(--card)';
+            cell.style.color = p.inside ? 'var(--link)' : 'var(--muted-foreground)';
+            cell.textContent = p.inside ? toHex(p.r) : '14';
+          }
+
+          cell.addEventListener('click', () => {
+            selectedPixel = { x: p.x, y: p.y };
+            renderPixelGrid();
+            renderPixelInfo();
+          });
+          pixelGrid.appendChild(cell);
+        });
+      }
+
+      function renderPixelInfo() {
+        const p = gridData.find(it => it.x === selectedPixel.x && it.y === selectedPixel.y);
+        const offset = (p.y * 8 + p.x) * 4;
+        const hexBytes = `${toHex(p.r)} ${toHex(p.g)} ${toHex(p.b)} ${toHex(p.a)}`;
+        pixelInspector.innerHTML = `
+          <div class="flex items-center justify-between">
+            <span class="font-bold text-[var(--foreground)]">Пиксель (X=${p.x}, Y=${p.y})</span>
+            <span class="px-2 py-0.5 rounded font-mono ${p.inside ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'bg-[var(--content)] text-[var(--muted-foreground)]'}">
+              ${p.inside ? 'Внутри треугольника' : 'Фон (Clear Color)'}
+            </span>
+          </div>
+          <div class="flex items-center gap-3 pt-1">
+            <div class="w-9 h-9 rounded border border-[var(--border)] shrink-0" style="background-color: rgb(${p.r}, ${p.g}, ${p.b})"></div>
+            <div class="font-mono space-y-0.5">
+              <div><strong>RGBA (десят.):</strong> (${p.r}, ${p.g}, ${p.b}, ${p.a})</div>
+              <div><strong>В VRAM (смещение +0x${toHex(offset)}):</strong> <span class="text-[var(--link)]">${hexBytes}</span></div>
+            </div>
+          </div>
+          <div class="text-[var(--muted-foreground)] pt-1">
+            ${p.inside
+              ? 'Растеризатор проверил центр клетки — точка попала внутрь треугольника. Пиксельный шейдер вычислил цвет, а ROP записал эти 4 байта в Framebuffer.'
+              : 'Центр клетки не попал в треугольник: в буфере кадра остался фоновый цвет очистки.'}
+          </div>
+        `;
+      }
+
+      rastBtns.forEach(b => {
+        b.addEventListener('click', () => {
+          rastView = b.dataset.rastView;
+          rastBtns.forEach(x => {
+            const active = x.dataset.rastView === rastView;
+            x.className = active
+              ? 'rast-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--primary)] text-[var(--primary-foreground)] border border-[var(--border)]'
+              : 'rast-btn px-2.5 py-1 rounded text-xs font-medium bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)]';
+          });
+          renderPixelGrid();
+        });
+      });
+      renderPixelGrid();
+      renderPixelInfo();
+
+      // --- Section 4: Screen Protection Comparator ---
+      const screenProtections = [
+        {
+          title: 'Уровень 1: Стандартное окно приложения',
+          layer: 'DWM / DXGI (открытые буферы)',
+          how: 'Приложение рисует в обычный Swap Chain, а DWM композитит его вместе с остальным рабочим столом.',
+          whoCanCapture: 'Любая программа записи экрана (OBS, скриншотеры, DXGI Desktop Duplication, BitBlt) и удалённый рабочий стол.',
+          limit: 'Защиты от захвата нет — это нормальный режим работы большинства программ.'
+        },
+        {
+          title: 'Уровень 2: SetWindowDisplayAffinity (WDA_EXCLUDEFROMCAPTURE) и Secure Desktop',
+          layer: 'User Mode / Win32k / DWM',
+          how: 'Флаг SetWindowDisplayAffinity говорит DWM исключить окно из API захвата (на скриншотах вместо окна пустота). Secure Desktop (экран UAC / входа Winlogon) выносится на отдельный объект рабочего стола, недоступный процессам обычного рабочего стола.',
+          whoCanCapture: 'Пользовательские скриншотеры и конференции видят чёрный/прозрачный прямоугольник; однако драйвер ядра (KMD) или вредоносный код с правами внутри процесса всё ещё видят незашифрованные буферы.',
+          limit: 'SetWindowDisplayAffinity — это мера защиты от случайного захвата и шпионского ПО в User Mode, а не криптографический DRM.'
+        },
+        {
+          title: 'Уровень 3: Protected Media Path (PMP) + PlayReady SL3000 + OPM + HDCP 2.2/2.3',
+          layer: 'PPL + GPU TEE + Display Engine + Физический кабель',
+          how: 'Декодирование видеопотока 4K/HDR происходит в защищённом процессе (PPL) с передачей зашифрованных кадров напрямую в аппаратный Trusted Execution Environment (TEE) видеокарты. Открытый Framebuffer никогда не покидает защищённую область памяти GPU. Перед выводом на экран OPM проверяет наличие HDCP-шифрования на кабеле HDMI/DisplayPort.',
+          whoCanCapture: 'Ни программы User Mode, ни обычные драйверы ядра, ни незашифрованная карта захвата на кабеле HDMI не могут получить открытые пиксели (при попытке программного захвата — чёрный экран).',
+          limit: 'Требует сертифицированного GPU, драйвера WDDM с поддержкой Hardware DRM и совместимого монитора с HDCP 2.2+.'
+        }
+      ];
+
+      const screenProtectDetail = document.getElementById('screenProtectDetail');
+      const scrBtns = Array.from(document.querySelectorAll('.scr-btn'));
+      function renderScreenProtect(idx) {
+        const s = screenProtections[idx];
+        screenProtectDetail.innerHTML = `
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="text-sm font-bold text-[var(--foreground)]">${s.title}</div>
+            <span class="text-xs font-mono px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] text-[var(--link)]">${s.layer}</span>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded p-3">
+              <div class="font-semibold text-[var(--foreground)] mb-1">Как работает</div>
+              <div class="text-[var(--muted-foreground)]">${s.how}</div>
+            </div>
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded p-3">
+              <div class="font-semibold text-[var(--foreground)] mb-1">Что доступно захвату</div>
+              <div class="text-[var(--muted-foreground)]">${s.whoCanCapture}</div>
+            </div>
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded p-3">
+              <div class="font-semibold text-[var(--warning)] mb-1">Границы и ограничения</div>
+              <div class="text-[var(--muted-foreground)]">${s.limit}</div>
+            </div>
+          </div>
+        `;
+        scrBtns.forEach((b, i) => {
+          b.className = i === idx
+            ? 'scr-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]'
+            : 'scr-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)]';
+        });
+      }
+      scrBtns.forEach(b => b.addEventListener('click', () => renderScreenProtect(Number(b.dataset.scr))));
+      renderScreenProtect(0);
+
+      // --- Section 4: Glossary ---
+      const glossaryItems = [
+        { term: 'Administrator Protection', tag: 'Windows 11 24H2/25H2', def: 'Режим, при котором администратор работает с урезанным токеном, а права повышаются JIT по Windows Hello.' },
+        { term: 'AMSI', tag: 'User / EDR', def: 'Antimalware Scan Interface — интерфейс инспекции скриптов и буферов до выполнения (PowerShell, JS, .NET).' },
+        { term: 'CET / Shadow Stack', tag: 'Кремний CPU', def: 'Аппаратный теневой стек адресов возврата для защиты User Mode и ядра от ROP-атак.' },
+        { term: 'Command Buffer', tag: 'Рендеринг (Слой 1)', def: 'Бинарный список команд отрисовки и состояний конвейера, сформированный UMD для GPU.' },
+        { term: 'Credential Guard', tag: 'VTL1 / IUM', def: 'Изоляция секретов LSA (хэшей и билетов Kerberos) в процессе LsaIso.exe внутри VTL1.' },
+        { term: 'DirectComposition', tag: 'Рендеринг (Слой 2)', def: 'Подсистема Windows для объединения визуальных деревьев из Win32, DirectX и XAML без лишнего копирования.' },
+        { term: 'DMA / IOMMU', tag: 'Шины / Железо', def: 'Прямой доступ устройств к RAM в обход CPU; IOMMU (VT-d / AMD-Vi) ограничивает адреса, доступные устройствам.' },
+        { term: 'DWM (dwm.exe)', tag: 'Рендеринг (Слой 2)', def: 'Desktop Window Manager — композитный оконный менеджер Windows, собирающий рабочий стол или настраивающий MPO.' },
+        { term: 'dxgkrnl.sys', tag: 'Рендеринг (Слой 3)', def: 'Ядро графической подсистемы DirectX (Ring 0): содержит VidMm, VidSch и VidPN.' },
+        { term: 'DXIL / SPIR-V', tag: 'Рендеринг (Слой 0)', def: 'Промежуточный бинарный байткод шейдеров для DirectX 12 и Vulkan перед компиляцией в GPU ISA.' },
+        { term: 'EPT / NPT (SLAT)', tag: 'Гипервизор (Ring -1)', def: 'Таблицы трансляции второго уровня; изолируют память VTL1 от VTL0 и позволяют перехватывать доступ к страницам.' },
+        { term: 'ETW-TI', tag: 'Ядро / EDR', def: 'Threat Intelligence ETW — защищённый канал ядерной телеметрии, доступный только PPL-драйверам защиты.' },
+        { term: 'Framebuffer', tag: 'Рендеринг (Слой 5)', def: 'Буфер в VRAM, где хранится готовая двумерная битовая карта пикселей кадра.' },
+        { term: 'HAGS', tag: 'WDDM / GPU', def: 'Hardware-Accelerated GPU Scheduling — перенос планирования очередей команд с CPU на контроллер внутри GPU.' },
+        { term: 'HDCP 2.2 / 2.3', tag: 'Рендеринг (Слой 6)', def: 'Шифрование цифрового видеопотока по кабелю HDMI/DisplayPort от GPU до монитора.' },
+        { term: 'HVCI (Memory Integrity)', tag: 'VTL1 / VBS', def: 'Проверка подписи драйверов в VTL1 и жёсткое аппаратное соблюдение правила W^X для памяти ядра.' },
+        { term: 'Intel PT', tag: 'Трассировка CPU', def: 'Аппаратная запись точного потока переходов CPU в физическую память через структуру ToPA.' },
+        { term: 'KPP (PatchGuard)', tag: 'VTL0 Ядро', def: 'Сторожевой механизм ядра, вызывающий BSOD при несанкционированном патчинге SSDT, IDT, MSR или кода ntoskrnl.' },
+        { term: 'KPTI (KVA Shadow)', tag: 'CPU / Ядро', def: 'Изоляция таблиц страниц ядра от пользовательского пространства для защиты от атак класса Meltdown.' },
+        { term: 'MDS / Spectre / Meltdown', tag: 'Микроархитектура', def: 'Классы атак через спекулятивное исполнение и внутренние буферы CPU с извлечением данных по таймингам кэша.' },
+        { term: 'Microsoft Pluton', tag: 'Кремний / SoC', def: 'Встроенный в процессор криптографический процессор безопасности, устраняющий уязвимую внешнюю шину к TPM.' },
+        { term: 'MPO (Multi-Plane Overlays)', tag: 'WDDM / Display', def: 'Аппаратное наложение независимых слоёв (игра + оверлей) прямо контроллером дисплея на этапе Scanout.' },
+        { term: 'OPM / PMP', tag: 'Защита медиа', def: 'Protected Media Path и Output Protection Manager — изоляция декодирования DRM и контроль защиты видеовыходов (HDCP).' },
+        { term: 'PlayReady SL3000', tag: 'Hardware DRM', def: 'Аппаратный DRM: ключи и расшифрованные кадры не покидают защищённый TEE внутри GPU.' },
+        { term: 'PPL', tag: 'User / Kernel', def: 'Protected Process Light — защита процессов (LSA, антивирус) от чтения памяти и инжекта даже администраторами.' },
+        { term: 'Rasterizer / ROP', tag: 'GPU (Слой 5)', def: 'Блоки GPU, переводящие треугольники в дискретную сетку пикселей и записывающие итоговый цвет в Framebuffer.' },
+        { term: 'Scanout', tag: 'GPU (Слой 6)', def: 'Построчное чтение пикселей из Framebuffer контроллером дисплея и отправка их на кабель синхронно с частотой монитора.' },
+        { term: 'SMM / ME / PSP', tag: 'Ring -2 / -3', def: 'Привилегированные режимы прошивок и сопроцессоров платформы (SMRAM, Intel CSME, AMD PSP), работающие ниже ОС.' },
+        { term: 'T-CON & ЦАП', tag: 'Монитор (Слой 7)', def: 'Контроллер таймингов и драйверы матрицы монитора, превращающие двоичный цвет субпикселей в напряжение и свет.' },
+        { term: 'VBS / VTL0 / VTL1', tag: 'Гипервизор / ОС', def: 'Virtualization-Based Security: разделение одной Windows на обычный (VTL0) и доверенный изолированный (VTL1) миры.' }
+      ];
+
+      const glossarySearch = document.getElementById('glossarySearch');
+      const glossaryGrid = document.getElementById('glossaryGrid');
+
+      function renderGlossary(filter) {
+        const q = (filter || '').trim().toLowerCase();
+        const items = glossaryItems.filter(it =>
+          !q || it.term.toLowerCase().includes(q) || it.tag.toLowerCase().includes(q) || it.def.toLowerCase().includes(q)
+        );
+        glossaryGrid.innerHTML = items.length
+          ? items.map(it => `
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-bold text-[var(--foreground)]">${it.term}</span>
+                <span class="text-xs font-mono px-2 py-0.5 rounded bg-[var(--content)] border border-[var(--card-border)] text-[var(--muted-foreground)]">${it.tag}</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)]">${it.def}</div>
+            </div>
+          `).join('')
+          : `<div class="col-span-full text-xs text-[var(--muted-foreground)] p-3 bg-[var(--card)] border border-[var(--border)] rounded-lg">Совпадений не найдено.</div>`;
+      }
+
+      glossarySearch.addEventListener('input', e => renderGlossary(e.target.value));
+      renderGlossary('');
+    })();
+  </script>
+</body>
+</html>
