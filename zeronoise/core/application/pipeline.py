@@ -27,6 +27,24 @@ from zeronoise.core.ports import (
 )
 
 
+_INTERACTIVE_GADGET_PROCS: frozenset[str] = frozenset(
+    {
+        "telegram.exe",
+        "discord.exe",
+        "whatsapp.exe",
+        "slack.exe",
+        "teams.exe",
+        "chrome.exe",
+        "msedge.exe",
+        "browser.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+    }
+)
+
+
 class DecisionPipeline:
     """Runs observations through ordered stages, caches results, logs events, and spawns overlay masks."""
 
@@ -68,29 +86,50 @@ class DecisionPipeline:
             return None
         if action != "OVERLAY_MASK" or obs.bbox is None:
             return None
-        opacity_map = {
-            "soft_blur": 0.62,
-            "strict_hide": 0.95,
-            "focus_full": 0.98,
-        }
-        opacity = opacity_map.get(censorship_mode, 0.95)
-        key = f"{obs.hwnd}:{obs.app_or_domain}:{obs.bbox.x}:{obs.bbox.y}:{obs.bbox.w}:{obs.bbox.h}"
+
+        base_op = 0.42
+        if self.config_control is not None:
+            try:
+                base_op = float(self.config_control.get_windows().mask_opacity)
+            except Exception:
+                base_op = 0.42
+        base_op = max(0.15, min(0.95, base_op))
+        if censorship_mode == "soft_blur":
+            opacity = max(0.12, min(0.75, base_op * 0.65))
+        elif censorship_mode == "focus_full":
+            opacity = max(0.22, min(0.92, base_op * 1.20))
+        else:
+            opacity = base_op
+
+        ox, oy, ow, oh = int(obs.bbox.x), int(obs.bbox.y), max(24, int(obs.bbox.w)), max(20, int(obs.bbox.h))
+        proc_low = (obs.app_or_domain or "").strip().lower()
+        is_whole_win_sensor = obs.id.startswith(("win_", "vis_"))
+        if is_whole_win_sensor and proc_low in _INTERACTIVE_GADGET_PROCS:
+            # Never blanket an entire messenger/browser gadget; render a compact top strip so chat/tabs stay usable
+            strip_w = min(max(220, ow - 40), 520)
+            strip_h = 42
+            ox = ox + max(12, (ow - strip_w) // 2)
+            oy = oy + 36
+            ow = strip_w
+            oh = strip_h
+
+        key = f"{obs.hwnd}:{obs.app_or_domain}:{ox}:{oy}:{ow}:{oh}"
         obj_id = f"mask_{hashlib.md5(key.encode('utf-8')).hexdigest()[:10]}"
-        ttl = 0.0 if obs.hwnd > 0 else 12.0
+        ttl = 6.0 if is_whole_win_sensor else (0.0 if obs.hwnd > 0 else 12.0)
         created = self.scene_hub.upsert(
             OverlaySpec(
                 id=obj_id,
                 kind="mask",
                 target_hwnd=obs.hwnd,
-                x=obs.bbox.x,
-                y=obs.bbox.y,
-                w=obs.bbox.w,
-                h=obs.bbox.h,
+                x=ox,
+                y=oy,
+                w=ow,
+                h=oh,
                 title=f"Скрыто ZeroNoise · {category}",
                 body=reason,
                 color="#0f172a",
                 accent="#38bdf8",
-                opacity=opacity,
+                opacity=round(opacity, 3),
                 click_through=True,
                 ttl_sec=ttl,
             )
@@ -235,6 +274,8 @@ class DecisionPipeline:
             verdict_norm = "BLOCK" if draft.verdict == "BLOCK" else "ALLOW"
             if verdict_norm == "BLOCK":
                 blocked_count += 1
+            elif obs.hwnd > 0 and obs.id.startswith(("win_", "vis_")):
+                self.scene_hub.remove_by_hwnd(obs.hwnd)
             action = route_action(verdict=verdict_norm, source=obs.source, has_bbox=obs.bbox is not None)
             overlay_id = self._spawn_overlay_if_needed(
                 obs,

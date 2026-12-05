@@ -6,6 +6,7 @@ import asyncio
 import html
 from pathlib import Path
 import secrets
+import time
 from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -531,12 +532,19 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         clean_txt = (req.text or "").strip()
         if not clean_txt:
             raise HTTPException(status_code=400, detail="Введите текст сообщения для проверки")
-        prev_prompt: str | None = None
-        if (req.description or "").strip():
-            cur_pol = container.policy_store.get_policy()
-            if (req.description or "").strip() != cur_pol.custom_prompt:
-                prev_prompt = cur_pol.custom_prompt
-                container.policy_store.update_policy({"custom_prompt": (req.description or "").strip()})
+        cur_pol = container.policy_store.get_policy()
+        temp_patch: dict[str, Any] = {}
+        restore_patch: dict[str, Any] = {}
+        if cur_pol.mode == "paused":
+            temp_patch["mode"] = "focus"
+            restore_patch["mode"] = "paused"
+        req_desc = (req.description or "").strip()
+        if req_desc and req_desc != cur_pol.custom_prompt:
+            temp_patch["custom_prompt"] = req_desc
+            restore_patch["custom_prompt"] = cur_pol.custom_prompt
+        if temp_patch:
+            container.policy_store.update_policy(temp_patch)
+        t0 = time.perf_counter()
         try:
             obs = Observation(
                 id=f"abs_test_{secrets.token_hex(4)}",
@@ -547,6 +555,12 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
             )
             decisions = await container.pipeline.classify_batch([obs], force_cloud=True)
             d = decisions[0]
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            container.log_hub.emit(
+                "INFO",
+                "ai",
+                f"Тест ИИ [{d.layer}] → {d.verdict} ({d.category}, {latency_ms} мс): {clean_txt[:70]}",
+            )
             return {
                 "verdict": d.verdict,
                 "action": d.action,
@@ -554,10 +568,11 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
                 "reason": d.reason,
                 "layer": d.layer,
                 "confidence": d.confidence,
+                "latency_ms": latency_ms,
             }
         finally:
-            if prev_prompt is not None:
-                container.policy_store.update_policy({"custom_prompt": prev_prompt})
+            if restore_patch:
+                container.policy_store.update_policy(restore_patch)
 
     @app.get("/api/logs", dependencies=[auth_dep])
     def get_logs(limit: int = Query(200, ge=1, le=500), category: str | None = Query(default=None)) -> dict[str, Any]:

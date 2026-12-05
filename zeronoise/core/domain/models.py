@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import re
 import time
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -618,14 +619,25 @@ def parse_window_region_rule(raw: str) -> dict[str, Any] | None:
         return None
     if not isinstance(data, dict):
         return None
-    process = str(data.get("process") or "").strip().lower()
+    process = str(data.get("process") or data.get("process_name") or "").strip().lower()
     if not process:
         return None
+    bbox_src = (
+        data["normalized_bbox"]
+        if isinstance(data.get("normalized_bbox"), dict)
+        else (data["bbox"] if isinstance(data.get("bbox"), dict) else None)
+    )
     try:
-        rx = float(data["rx"])
-        ry = float(data["ry"])
-        rw = float(data["rw"])
-        rh = float(data["rh"])
+        rx_v = data["rx"] if "rx" in data else (bbox_src["rx"] if bbox_src and "rx" in bbox_src else None)
+        ry_v = data["ry"] if "ry" in data else (bbox_src["ry"] if bbox_src and "ry" in bbox_src else None)
+        rw_v = data["rw"] if "rw" in data else (bbox_src["rw"] if bbox_src and "rw" in bbox_src else None)
+        rh_v = data["rh"] if "rh" in data else (bbox_src["rh"] if bbox_src and "rh" in bbox_src else None)
+        if rx_v is None or ry_v is None or rw_v is None or rh_v is None:
+            return None
+        rx = float(rx_v)
+        ry = float(ry_v)
+        rw = float(rw_v)
+        rh = float(rh_v)
     except (KeyError, TypeError, ValueError):
         return None
     rx = max(0.0, min(0.98, rx))
@@ -639,6 +651,8 @@ def parse_window_region_rule(raw: str) -> dict[str, Any] | None:
     scope = "messages" if raw_scope == "messages" else "region"
 
     raw_kw = data.get("keywords")
+    if isinstance(raw_kw, str):
+        raw_kw = [part.strip() for part in re.split(r"[,;\n]+", raw_kw) if part.strip()]
     keywords: list[str] = []
     if isinstance(raw_kw, list):
         seen_kw: set[str] = set()

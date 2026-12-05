@@ -267,11 +267,32 @@ class RuleDiscoveryService:
         if override in {"messages", "region"}:
             return override
         proc = (sample.process_name or "").strip().lower()
+        title_low = (sample.window_title or "").strip().lower()
         ct = (sample.uia_control_type or "").strip().lower()
         area = float(sample.rw) * float(sample.rh)
         if proc in {"telegram.exe", "discord.exe", "whatsapp.exe", "slack.exe", "teams.exe"}:
             return "messages"
+        if any(
+            tok in title_low
+            for tok in (
+                "telegram",
+                "discord",
+                "whatsapp",
+                "slack",
+                "vk",
+                "вконтакте",
+                "youtube",
+                "reddit",
+                "дзен",
+                "лента",
+                "чат",
+                "мессенджер",
+            )
+        ):
+            return "messages"
         if ct in {"listitem", "list", "dataitem", "document", "scrollview"} or area >= 0.22:
+            return "messages"
+        if ct in {"group", "pane"} and int(sample.pixel_w) >= 240 and int(sample.pixel_h) >= 160:
             return "messages"
         return "region"
 
@@ -506,7 +527,9 @@ class RuleDiscoveryService:
                 status=status,
                 applied_rule_id=applied_rule_id,
             )
-            proposals_out.append(prop.to_dict())
+            prop_dict = prop.to_dict()
+            prop_dict["human"] = describe_rule_human(kind, value, reason)
+            proposals_out.append(prop_dict)
 
         if applied_any:
             self.cache.clear()
@@ -752,6 +775,77 @@ class RuleDiscoveryService:
             self.data_hub.publish(HubEvent(type="rules.updated", topic="rules", source="discovery", payload=payload))
         return payload
 
+    def _hydrate_ai_window_region_item(
+        self,
+        item: dict[str, Any],
+        *,
+        samples: list[InspectionSample],
+        scopes_map: dict[int, str],
+        clean_desc: str,
+        abstract_enabled: bool,
+    ) -> dict[str, Any]:
+        if str(item.get("kind") or "").strip() != "blocked_window_region":
+            return item
+        raw_val = item.get("value")
+        val_dict: dict[str, Any] = {}
+        if isinstance(raw_val, dict):
+            val_dict = dict(raw_val)
+        elif isinstance(raw_val, str) and raw_val.strip():
+            try:
+                loaded = json.loads(raw_val)
+                if isinstance(loaded, dict):
+                    val_dict = dict(loaded)
+            except Exception:
+                val_dict = {}
+
+        matched: InspectionSample | None = None
+        sid_raw = item.get("sample_id") if item.get("sample_id") is not None else val_dict.get("sample_id")
+        if sid_raw is not None:
+            try:
+                sid_int = int(sid_raw)
+                matched = next((s for s in samples if int(s.id) == sid_int), None)
+            except (TypeError, ValueError):
+                matched = None
+        proc_hint = str(val_dict.get("process") or val_dict.get("process_name") or "").strip().lower()
+        if matched is None and proc_hint:
+            matched = next((s for s in samples if (s.process_name or "").strip().lower() == proc_hint), None)
+        if matched is None and len(samples) == 1:
+            matched = samples[0]
+
+        if matched is not None:
+            if not proc_hint:
+                val_dict["process"] = matched.process_name or "*"
+            if not all(k in val_dict for k in ("rx", "ry", "rw", "rh")):
+                nb = val_dict.get("normalized_bbox")
+                if isinstance(nb, dict) and all(k in nb for k in ("rx", "ry", "rw", "rh")):
+                    for k in ("rx", "ry", "rw", "rh"):
+                        val_dict[k] = nb[k]
+                else:
+                    val_dict["rx"] = matched.rx
+                    val_dict["ry"] = matched.ry
+                    val_dict["rw"] = matched.rw
+                    val_dict["rh"] = matched.rh
+            if matched.id in scopes_map:
+                val_dict["scope"] = scopes_map[matched.id]
+            elif not val_dict.get("scope"):
+                val_dict["scope"] = self._default_sample_scope(matched)
+            if not val_dict.get("label"):
+                val_dict["label"] = (matched.note or matched.uia_name or matched.uia_control_type or "Область")[:60]
+
+        if str(val_dict.get("scope") or "").strip().lower() == "messages":
+            has_kws = bool(val_dict.get("keywords"))
+            has_abs = bool(str(val_dict.get("abstract_prompt") or "").strip())
+            if not has_abs and abstract_enabled and clean_desc:
+                val_dict["abstract_prompt"] = clean_desc[:280]
+            if not has_kws and matched is not None:
+                kws = self._extract_sample_keywords(matched, clean_desc)
+                if kws:
+                    val_dict["keywords"] = kws
+
+        out_item = dict(item)
+        out_item["value"] = val_dict
+        return out_item
+
     async def _synthesize_plan_core(
         self,
         *,
@@ -810,15 +904,20 @@ class RuleDiscoveryService:
             ]
             prompt_text = (
                 "Ты единый генератор правил фильтрации ZeroNoise (L0 + абстрактный ИИ-фильтр).\n"
-                "ВАЖНО: для мессенджеров/чатов/лент новостей (Telegram, Discord, списки) в `blocked_window_region` ставь "
+                "ВАЖНО:\n"
+                "1) Для мессенджеров/чатов/лент новостей (Telegram, Discord, списки, широкие группы) в `blocked_window_region` ставь "
                 '`"scope":"messages"`, `"keywords":[...]` и `"abstract_prompt":"..."` — тогда сам гаджет остаётся прозрачным/рабочим, '
-                "а скрываются ТОЛЬКО подходящие сообщения внутри него! Ставь `\"scope\":\"region\"` только для статичных баннеров.\n"
+                'а скрываются ТОЛЬКО подходящие сообщения внутри него! Ставь `"scope":"region"` только для статичных баннеров.\n'
+                '2) Для мессенджеров (telegram.exe, discord.exe и т.п.) оставляй `"title_contains":""`, если пользователь явно не просил ограничить одним каналом.\n'
+                "3) В поле `value` для `blocked_window_region` ОБЯЗАТЕЛЬНО передавай плоский JSON с ключами `process`, `rx`, `ry`, `rw`, `rh` "
+                "(плюс `title_contains`, `label`, `scope`, `keywords`, `abstract_prompt`, опционально `sample_id`), например:\n"
+                '\'{"process":"telegram.exe","title_contains":"","rx":0.35,"ry":0.10,"rw":0.60,"rh":0.80,"label":"Лента чата","scope":"messages","keywords":["реклама","шок"],"abstract_prompt":"скрывать кликбейт, мемы и рекламу"}\'\n'
                 f"Защищённые домены (НИКОГДА не блокируй): {json.dumps(network_cfg.sni_bypass_hosts, ensure_ascii=False)}\n"
                 f"Абстрактный фильтр разрешён: {bool(abstract_enabled)}\n"
                 f"Описание от пользователя (что не должно появляться): {clean_desc or '(не задано, суди по выбранным блокам)'}\n"
                 f"Выбранные пользователем блоки экрана ({len(meta_rows)}): {json.dumps(meta_rows, ensure_ascii=False)}\n\n"
                 "Верни СТРОГО JSON-объект:\n"
-                '{"summary":"<кратко на русском>","rules":[{"kind":"blocked_domain|hard_block_domain|allowed_domain|blocked_url_pattern|blocked_keyword|blocked_window_region","value":"<строка или JSON>","confidence":0.9,"reason":"<кратко>"}],'
+                '{"summary":"<кратко на русском>","rules":[{"kind":"blocked_domain|hard_block_domain|allowed_domain|blocked_url_pattern|blocked_keyword|blocked_window_region","value":"<строка или плоский JSON>","confidence":0.9,"reason":"<кратко>"}],'
                 '"blocked_categories_add":["..."],"allowed_topics_add":["..."]}'
             )
             parts: list[dict[str, Any]] = [{"text": prompt_text}]
@@ -880,56 +979,85 @@ class RuleDiscoveryService:
         seen_batch: set[tuple[str, str]] = set()
         planned_rules: list[dict[str, Any]] = []
 
-        for item in raw_rules:
-            if not isinstance(item, dict):
-                continue
-            validated = self._validate_candidate(item.get("kind", ""), item.get("value"), network_cfg)
-            if validated is None:
-                continue
-            kind, value = validated
-            pair = (kind, value.lower())
-            if pair in seen_batch or pair in existing_pairs:
-                continue
-            seen_batch.add(pair)
-            try:
-                conf = max(0.0, min(1.0, float(item.get("confidence", 0.85))))
-            except (TypeError, ValueError):
-                conf = 0.85
-            reason = str(item.get("reason") or "Правило фильтрации").strip()[:240]
-            dry = self._dry_run_rule(
-                kind,
-                value,
-                recent_events=recent_events,
-                allowed_topics=policy.allowed_topics,
-                policy=policy,
-            )
-            human = describe_rule_human(kind, value, reason)
-            matched_samples: list[str] = []
-            if kind == "blocked_window_region":
-                parsed_reg = parse_window_region_rule(value) or {}
-                kws = [k.lower() for k in (parsed_reg.get("keywords") or [])]
-                for s in samples:
-                    if s.uia_name:
-                        txt_s = s.uia_name.replace("\n", " ").strip()[:140]
-                        if not kws or any(k in txt_s.lower() for k in kws) or parsed_reg.get("abstract_prompt"):
-                            if txt_s and txt_s not in matched_samples:
-                                matched_samples.append(txt_s)
-            elif kind == "blocked_keyword":
-                for s in samples:
-                    if s.uia_name and value.lower() in s.uia_name.lower():
-                        matched_samples.append(s.uia_name.replace("\n", " ").strip()[:140])
+        def _collect_planned(candidates_list: list[dict[str, Any]]) -> None:
+            for raw_item in candidates_list:
+                if not isinstance(raw_item, dict):
+                    continue
+                item = self._hydrate_ai_window_region_item(
+                    raw_item,
+                    samples=samples,
+                    scopes_map=scopes_map,
+                    clean_desc=clean_desc or summary,
+                    abstract_enabled=abstract_enabled,
+                )
+                validated = self._validate_candidate(item.get("kind", ""), item.get("value"), network_cfg)
+                if validated is None:
+                    continue
+                kind, value = validated
+                pair = (kind, value.lower())
+                if pair in seen_batch or pair in existing_pairs:
+                    continue
+                seen_batch.add(pair)
+                try:
+                    conf = max(0.0, min(1.0, float(item.get("confidence", 0.85))))
+                except (TypeError, ValueError):
+                    conf = 0.85
+                reason = str(item.get("reason") or "Правило фильтрации").strip()[:240]
+                dry = self._dry_run_rule(
+                    kind,
+                    value,
+                    recent_events=recent_events,
+                    allowed_topics=policy.allowed_topics,
+                    policy=policy,
+                )
+                human = describe_rule_human(kind, value, reason)
+                matched_samples: list[str] = []
+                if kind == "blocked_window_region":
+                    parsed_reg = parse_window_region_rule(value) or {}
+                    kws = [k.lower() for k in (parsed_reg.get("keywords") or [])]
+                    for s in samples:
+                        if s.uia_name:
+                            txt_s = s.uia_name.replace("\n", " ").strip()[:140]
+                            if not kws or any(k in txt_s.lower() for k in kws) or parsed_reg.get("abstract_prompt"):
+                                if txt_s and txt_s not in matched_samples:
+                                    matched_samples.append(txt_s)
+                elif kind == "blocked_keyword":
+                    for s in samples:
+                        if s.uia_name and value.lower() in s.uia_name.lower():
+                            matched_samples.append(s.uia_name.replace("\n", " ").strip()[:140])
 
-            planned_rules.append(
-                {
-                    "kind": kind,
-                    "value": value,
-                    "confidence": conf,
-                    "reason": reason,
-                    "human": human,
-                    "dry_run": dry,
-                    "matched_sample_texts": (matched_samples or dry.get("sample_titles") or [])[:4],
-                }
-            )
+                planned_rules.append(
+                    {
+                        "kind": kind,
+                        "value": value,
+                        "confidence": conf,
+                        "reason": reason,
+                        "human": human,
+                        "dry_run": dry,
+                        "matched_sample_texts": (matched_samples or dry.get("sample_titles") or [])[:4],
+                    }
+                )
+
+        _collect_planned(raw_rules)
+
+        if not planned_rules and (samples or clean_desc):
+            fb_rules: list[dict[str, Any]] = []
+            if samples:
+                _s_sum, s_rules = self._offline_rules_from_samples(
+                    samples,
+                    user_goal=clean_desc or summary,
+                    sample_scopes=scopes_map,
+                    abstract_enabled=abstract_enabled,
+                )
+                fb_rules.extend(s_rules)
+            if clean_desc:
+                g_res = self._offline_rules_from_goal(clean_desc)
+                fb_rules.extend(list(g_res.get("rules") or []))
+                if not blocked_cats_add:
+                    blocked_cats_add = list(g_res.get("blocked_categories_add") or [])
+                if not allowed_topics_add:
+                    allowed_topics_add = list(g_res.get("allowed_topics_add") or [])
+            _collect_planned(fb_rules)
 
         return {
             "description": clean_desc,
@@ -1025,10 +1153,14 @@ class RuleDiscoveryService:
             )
 
         region_rules = await asyncio.to_thread(self._enabled_window_region_rules)
+        applied_count = sum(1 for p in proposals_out if p.get("status") == "applied")
+        pending_count = sum(1 for p in proposals_out if p.get("status") == "pending")
         payload = {
             "description": clean_desc,
-            "applied_count": len(proposals_out),
-            "summary": f"Применено правил: {len(proposals_out)}.",
+            "applied_count": applied_count,
+            "pending_count": pending_count,
+            "policy_updated": bool(patch),
+            "summary": f"Применено правил: {applied_count}.",
             "proposals": proposals_out,
             "dry_run": dry_runs,
             "window_region_rules": region_rules,
@@ -1085,7 +1217,7 @@ class RuleDiscoveryService:
             await asyncio.to_thread(self.cache.clear)
 
         samples = ctx["samples"]
-        if samples:
+        if samples and (proposals_out or patch):
             await asyncio.to_thread(
                 self.inspection_store.mark_samples_status,
                 [s.id for s in samples],
@@ -1093,9 +1225,14 @@ class RuleDiscoveryService:
             )
 
         region_rules = await asyncio.to_thread(self._enabled_window_region_rules)
+        applied_count = sum(1 for p in proposals_out if p.get("status") == "applied")
+        pending_count = sum(1 for p in proposals_out if p.get("status") == "pending")
         payload = {
             "description": clean_desc,
             "analyzed_samples": len(samples),
+            "applied_count": applied_count,
+            "pending_count": pending_count,
+            "policy_updated": bool(patch),
             "ai_used": ai_used,
             "summary": ctx["summary"],
             "abstract_filter": ctx["abstract_filter"],

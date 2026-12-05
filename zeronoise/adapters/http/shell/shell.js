@@ -82,12 +82,23 @@
 
   function defaultScopeForSample(s) {
     const proc = String(s.process_name || "").toLowerCase();
+    const titleLow = String(s.window_title || "").toLowerCase();
     const ct = String(s.uia_control_type || "").toLowerCase();
     const area = Number(s.rw || 0) * Number(s.rh || 0);
     if (["telegram.exe", "discord.exe", "whatsapp.exe", "slack.exe", "teams.exe"].includes(proc)) {
       return "messages";
     }
+    if (
+      ["telegram", "discord", "whatsapp", "slack", "vk", "вконтакте", "youtube", "reddit", "дзен", "лента", "чат", "мессенджер"].some((tok) =>
+        titleLow.includes(tok)
+      )
+    ) {
+      return "messages";
+    }
     if (["listitem", "list", "dataitem", "document", "scrollview"].includes(ct) || area >= 0.22) {
+      return "messages";
+    }
+    if (["group", "pane"].includes(ct) && Number(s.pixel_w || 0) >= 240 && Number(s.pixel_h || 0) >= 160) {
       return "messages";
     }
     return "region";
@@ -368,16 +379,44 @@
     const box = document.getElementById("generateResultBox");
     if (!box) return;
     box.replaceChildren();
-    box.classList.remove("hidden", "err-banner");
-    box.classList.add("ok-banner");
-    box.appendChild(el("div", "", data.summary || "Правила готовы."));
     const props = Array.isArray(data.proposals) ? data.proposals : [];
     const dryRuns = Array.isArray(data.dry_run) ? data.dry_run : [];
+    const applied = props.filter((p) => p.status === "applied").length;
+    const pending = props.filter((p) => p.status === "pending").length;
+    const policyUpdated = Boolean(data.policy_updated);
+
+    box.classList.remove("hidden", "err-banner", "ok-banner");
+    if (applied > 0 || pending > 0 || policyUpdated) {
+      box.classList.add("ok-banner");
+    } else {
+      box.classList.add("err-banner");
+    }
+    box.appendChild(el("div", "", data.summary || "Правила готовы."));
+
+    if (applied > 0) {
+      box.appendChild(
+        el("div", "", `Применено правил: ${applied} — уже активно (переключитесь на целевое окно, чтобы увидеть фильтрацию).`)
+      );
+    } else if (pending > 0) {
+      box.appendChild(el("div", "", `Создано черновиков: ${pending} — нажмите «Применить» ниже в списке правил.`));
+    } else if (policyUpdated) {
+      box.appendChild(el("div", "", "Абстрактная политика ИИ обновлена и активна."));
+    } else {
+      box.appendChild(
+        el(
+          "div",
+          "",
+          "Новых правил не добавлено (правила уже есть в списке или области не распознаны). Нажмите «Прочитать, что заблокируется», чтобы проверить план."
+        )
+      );
+    }
+
     for (let i = 0; i < Math.min(props.length, 8); i += 1) {
       const p = props[i];
       const d = dryRuns[i] || {};
+      const titleTxt = (p.human && p.human.title) || `${p.rule_kind}: ${p.rule_value}`;
       const warn = d.fp_warning ? " [ВНИМАНИЕ: возможно ложное срабатывание]" : "";
-      box.appendChild(el("div", "muted", `• [${p.status}] ${p.rule_kind}: ${p.rule_value}${warn}`));
+      box.appendChild(el("div", "muted", `• [${p.status}] ${titleTxt}${warn}`));
     }
   }
 
@@ -772,8 +811,9 @@
       resBox.classList.remove("hidden", "ok-banner", "err-banner");
       resBox.classList.add(res.verdict === "BLOCK" ? "err-banner" : "ok-banner");
       const label = res.verdict === "BLOCK" ? "БУДЕТ ЗАБЛОКИРОВАНО" : "ПРОПУЩЕНО";
+      const msTxt = res.latency_ms ? ` · ${res.latency_ms} мс` : "";
       resBox.appendChild(
-        el("div", "", `${label} [${res.layer}] · категория: ${res.category} (${Math.round((res.confidence || 0) * 100)}%)`)
+        el("div", "", `${label} [${res.layer}] · категория: ${res.category} (${Math.round((res.confidence || 0) * 100)}%)${msTxt}`)
       );
       if (res.reason) {
         resBox.appendChild(el("div", "muted", res.reason));

@@ -270,6 +270,7 @@ class NativeRegionInspectorOverlay:
         self._hover_target: Any = None
         self._hover_chain: list[dict[str, Any]] = []
         self._chain_depth_idx: int = 0
+        self._scale_factor: float = 1.0
 
         # Picked items: {"hwnd": int, "rect": (sx, sy, sw, sh), "label": str}
         self._picked_blocks: list[dict[str, Any]] = []
@@ -315,6 +316,94 @@ class NativeRegionInspectorOverlay:
     def _is_zeronoise_window(title: str) -> bool:
         return "zeronoise" in (title or "").lower()
 
+    @classmethod
+    def _build_selectable_chain(
+        cls,
+        target_bbox: Any,
+        raw_chain: list[dict[str, Any]],
+        cursor_x: int,
+        cursor_y: int,
+    ) -> list[dict[str, Any]]:
+        """Filters oversized near-fullscreen UIA panes and synthesizes cursor-centered levels when needed."""
+        wb = target_bbox
+        win_w = max(48, int(getattr(wb, "w", 0) or 0))
+        win_h = max(24, int(getattr(wb, "h", 0) or 0))
+        win_x = int(getattr(wb, "x", 0) or 0)
+        win_y = int(getattr(wb, "y", 0) or 0)
+        win_area = max(1, win_w * win_h)
+
+        filtered: list[dict[str, Any]] = []
+        seen_keys: set[tuple[int, int, int, int]] = set()
+        hint_name = ""
+
+        for item in raw_chain or []:
+            if not isinstance(item, dict):
+                continue
+            if not hint_name and item.get("name"):
+                hint_name = str(item["name"]).replace("\n", " ").strip()[:80]
+            box = item.get("bbox")
+            if not isinstance(box, dict):
+                continue
+            bw = int(box.get("w", 0))
+            bh = int(box.get("h", 0))
+            if bw < 24 or bh < 18:
+                continue
+            near_full_win = (bw >= win_w - 8 and bh >= win_h - 8) or ((bw * bh) > int(win_area * 0.78))
+            if near_full_win:
+                continue
+            bx = max(win_x, min(win_x + win_w - bw, int(box.get("x", win_x))))
+            by = max(win_y, min(win_y + win_h - bh, int(box.get("y", win_y))))
+            key = (bx // 8, by // 8, bw // 8, bh // 8)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            copy_item = dict(item)
+            copy_item["bbox"] = {"x": bx, "y": by, "w": bw, "h": bh}
+            filtered.append(copy_item)
+
+        if len(filtered) < 2:
+            specs = [
+                (
+                    "Сообщение / карточка",
+                    min(460, max(160, int(win_w * 0.52))),
+                    min(110, max(54, int(win_h * 0.13))),
+                ),
+                (
+                    "Группа сообщений",
+                    min(540, max(220, int(win_w * 0.62))),
+                    min(270, max(120, int(win_h * 0.30))),
+                ),
+                (
+                    "Лента / колонка",
+                    min(620, max(280, int(win_w * 0.66))),
+                    min(540, max(240, int(win_h * 0.58))),
+                ),
+            ]
+            cx = max(win_x, min(win_x + win_w, int(cursor_x)))
+            cy = max(win_y, min(win_y + win_h, int(cursor_y)))
+            for ct_lbl, raw_dw, raw_dh in specs:
+                dw = max(48, min(raw_dw, max(48, win_w - 8)))
+                dh = max(24, min(raw_dh, max(24, win_h - 8)))
+                if (dw * dh) > int(win_area * 0.78) and len(filtered) >= 1:
+                    continue
+                sx = max(win_x, min(win_x + win_w - dw, cx - dw // 2))
+                sy = max(win_y, min(win_y + win_h - dh, cy - dh // 2))
+                key = (sx // 8, sy // 8, dw // 8, dh // 8)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                filtered.append(
+                    {
+                        "name": hint_name,
+                        "automation_id": "",
+                        "control_type": ct_lbl,
+                        "bbox": {"x": sx, "y": sy, "w": dw, "h": dh},
+                    }
+                )
+
+        filtered.sort(key=lambda entry: int(entry["bbox"]["w"]) * int(entry["bbox"]["h"]))
+        return filtered
+
     def _pick_default_chain_index(self, chain: list[dict[str, Any]]) -> int:
         for i, item in enumerate(chain):
             b = item.get("bbox") or {}
@@ -328,6 +417,8 @@ class NativeRegionInspectorOverlay:
             target = self._hover_target
             chain = list(self._hover_chain)
             idx = self._chain_depth_idx
+            scale = float(self._scale_factor)
+            cx_cur, cy_cur = self._cursor_x, self._cursor_y
         if target is None or target.bbox is None or not chain:
             return None
         safe_idx = max(0, min(len(chain) - 1, idx))
@@ -340,9 +431,18 @@ class NativeRegionInspectorOverlay:
         sy = max(wb.y, min(wb.y + wb.h - 16, int(box["y"])))
         sw = max(20, min(wb.x + wb.w - sx, int(box["w"])))
         sh = max(16, min(wb.y + wb.h - sy, int(box["h"])))
+        if abs(scale - 1.0) > 1e-3:
+            sw_s = max(48, min(wb.w, int(round(sw * scale))))
+            sh_s = max(24, min(wb.h, int(round(sh * scale))))
+            anchor_x = cx_cur if (wb.x <= cx_cur <= wb.x + wb.w) else (sx + sw // 2)
+            anchor_y = cy_cur if (wb.y <= cy_cur <= wb.y + wb.h) else (sy + sh // 2)
+            sx = max(wb.x, min(wb.x + wb.w - sw_s, anchor_x - sw_s // 2))
+            sy = max(wb.y, min(wb.y + wb.h - sh_s, anchor_y - sh_s // 2))
+            sw, sh = sw_s, sh_s
         ct = str(chosen.get("control_type") or "блок")
         nm = str(chosen.get("name") or "").replace("\n", " ").strip()[:32]
-        lvl_txt = f"Уровень {safe_idx + 1}/{len(chain)} · {ct}" + (f": {nm}" if nm else "")
+        scale_txt = f" ×{scale:.2f}" if abs(scale - 1.0) > 1e-3 else ""
+        lvl_txt = f"Уровень {safe_idx + 1}/{len(chain)}{scale_txt} · {ct}" + (f": {nm}" if nm else "")
         return target, chosen, (sx, sy, sw, sh), lvl_txt
 
     def _paint(self) -> None:
@@ -356,7 +456,7 @@ class NativeRegionInspectorOverlay:
 
         hover_rect: tuple[int, int, int, int] | None = None
         hover_label = ""
-        hud_text = "Исследование: зажмите Alt и наведите на блок | Alt+Колесо: уровень | Esc: выход"
+        hud_text = "Исследование: Alt+Тяни ЛКМ (любая рамка) | Alt+Колесо (размер) | Alt+Клик (блок) | Esc (выход)"
 
         if dragging:
             rx0 = min(dx0, dx1)
@@ -372,9 +472,9 @@ class NativeRegionInspectorOverlay:
                 target, _chosen, rect, lvl_txt = active
                 hover_rect = rect
                 hover_label = lvl_txt
-                hud_text = f"{target.process_name} · {lvl_txt} · {rect[2]}×{rect[3]} · Колесо: шире/уже"
+                hud_text = f"{target.process_name} · {lvl_txt} · {rect[2]}×{rect[3]} · Колесо: размер · Тяни ЛКМ: своя рамка"
             else:
-                hud_text = "Alt зажат — наведите курсор на окно или элемент"
+                hud_text = "Alt зажат — наведите курсор на окно или элемент (Тяни ЛКМ: своя рамка)"
 
         # Paint top-center compact glass HUD
         hud_w = min(max(320, self._vw - 40), 660)
@@ -467,21 +567,8 @@ class NativeRegionInspectorOverlay:
                 self._dirty.set()
                 return
 
-            chain = UiaComReader.read_block_chain_at_point(x, y, window_bbox=target.bbox)
-            if not chain:
-                wb = target.bbox
-                dw = min(360, max(90, wb.w // 3))
-                dh = min(200, max(60, wb.h // 4))
-                sx = max(wb.x, min(wb.x + wb.w - dw, x - dw // 2))
-                sy = max(wb.y, min(wb.y + wb.h - dh, y - dh // 2))
-                chain = [
-                    {
-                        "name": target.title[:80],
-                        "automation_id": "",
-                        "control_type": "Pane",
-                        "bbox": {"x": sx, "y": sy, "w": dw, "h": dh},
-                    }
-                ]
+            raw_chain = UiaComReader.read_block_chain_at_point(x, y, window_bbox=target.bbox)
+            chain = self._build_selectable_chain(target.bbox, raw_chain, x, y)
 
             default_idx = self._pick_default_chain_index(chain)
             with self._state_lock:
@@ -616,6 +703,7 @@ class NativeRegionInspectorOverlay:
         enable_per_monitor_dpi_v2()
         self._vx, self._vy, self._vw, self._vh = get_virtual_screen_rect()
         self._wheel_bias = 0
+        self._scale_factor = 1.0
 
         def _wnd_proc(hwnd, msg, wp, lp):
             if msg == WM_NCHITTEST:
@@ -643,9 +731,14 @@ class NativeRegionInspectorOverlay:
                     step = 1 if raw_delta > 0 else -1
                     with self._state_lock:
                         chain_len = len(self._hover_chain)
-                        if chain_len > 1:
-                            self._chain_depth_idx = max(0, min(chain_len - 1, self._chain_depth_idx + step))
-                        self._wheel_bias = max(-4, min(4, int(self._wheel_bias) + step))
+                        cur_idx = self._chain_depth_idx
+                        nxt_idx = max(0, min(chain_len - 1, cur_idx + step)) if chain_len > 0 else 0
+                        if chain_len > 1 and nxt_idx != cur_idx:
+                            self._chain_depth_idx = nxt_idx
+                            self._scale_factor = 1.0
+                            self._wheel_bias = max(-4, min(4, int(self._wheel_bias) + step))
+                        else:
+                            self._scale_factor = max(0.45, min(2.0, round(self._scale_factor + step * 0.15, 2)))
                     self._dirty.set()
                     return 1
                 elif msg_id == WM_LBUTTONDOWN and self._alt_held:
@@ -658,7 +751,7 @@ class NativeRegionInspectorOverlay:
                     return 1
                 elif msg_id == WM_LBUTTONUP and self._dragging:
                     self._dragging = False
-                    dragged = abs(mx - self._drag_x0) >= 18 or abs(my - self._drag_y0) >= 18
+                    dragged = abs(mx - self._drag_x0) >= 12 or abs(my - self._drag_y0) >= 12
                     self._pending_click = (self._drag_x0, self._drag_y0, mx, my, dragged)
                     return 1
                 elif msg_id == WM_RBUTTONUP and self._alt_held:
@@ -698,10 +791,10 @@ class NativeRegionInspectorOverlay:
                 if alt_now != self._alt_held:
                     self._alt_held = alt_now
                     if not alt_now:
-                        self._dragging = False
-                        with self._state_lock:
-                            self._hover_target = None
-                            self._hover_chain = []
+                        if not self._dragging:
+                            with self._state_lock:
+                                self._hover_target = None
+                                self._hover_chain = []
                     else:
                         pt = POINT()
                         USER32.GetCursorPos(ctypes.byref(pt))

@@ -13,6 +13,7 @@ from tests.conftest import InMemorySecretBackend
 from zeronoise.adapters.dpapi_secrets import SecretManager
 from zeronoise.adapters.engines.google import GoogleGeminiEngine
 from zeronoise.adapters.windows.region_inspector import (
+    NativeRegionInspectorOverlay,
     render_inspector_overlay_bgra,
     render_selection_box_bgra,
 )
@@ -24,8 +25,16 @@ from zeronoise.adapters.windows.win32_common import (
 )
 from zeronoise.bootstrap import build_container, create_app
 from zeronoise.config import ConfigManager
+from zeronoise.core.application.discovery import RuleDiscoveryService
 from zeronoise.core.application.network_filter import NetworkFilterService
-from zeronoise.core.domain.models import describe_rule_human, format_window_region_rule, parse_window_region_rule
+from zeronoise.core.domain.models import (
+    BBox,
+    InspectionSample,
+    Observation,
+    describe_rule_human,
+    format_window_region_rule,
+    parse_window_region_rule,
+)
 from zeronoise.core.domain.network import PageBridgeTokenSigner
 
 
@@ -515,3 +524,216 @@ def test_network_filter_blocks_direct_url_patterns(tmp_env) -> None:
     asyncio.run(svc.handle_request(flow_ok))
     assert flow_ok.response_status is None
     assert svc.stats()["url_patterns_blocked"] == 2
+
+
+def test_v031_resilient_region_parsing_and_browser_telegram_scope() -> None:
+    nested = json.dumps(
+        {
+            "process_name": "Telegram.exe",
+            "normalized_bbox": {"rx": 0.1, "ry": 0.1, "rw": 0.6, "rh": 0.8},
+            "scope": "messages",
+            "keywords": "кликбейт, мемчики; реклама",
+            "abstract_prompt": "скрывать мусор",
+        },
+        ensure_ascii=False,
+    )
+    parsed = parse_window_region_rule(nested)
+    assert parsed is not None
+    assert parsed["process"] == "telegram.exe"
+    assert abs(parsed["rw"] - 0.6) < 1e-4
+    assert parsed["scope"] == "messages"
+    assert parsed["keywords"] == ["кликбейт", "мемчики", "реклама"]
+
+    browser_tg = InspectionSample(
+        id=1,
+        process_name="browser.exe",
+        window_title="Telegram Web — Чат",
+        hwnd=1234,
+        rx=0.1,
+        ry=0.1,
+        rw=0.38,
+        rh=0.42,
+        pixel_x=100,
+        pixel_y=100,
+        pixel_w=590,
+        pixel_h=436,
+        uia_name="",
+        uia_control_type="Group",
+    )
+    assert RuleDiscoveryService._default_sample_scope(browser_tg) == "messages"
+
+    small_group = InspectionSample(
+        id=2,
+        process_name="notepad.exe",
+        window_title="Документ",
+        hwnd=1235,
+        rx=0.1,
+        ry=0.1,
+        rw=0.2,
+        rh=0.1,
+        pixel_x=10,
+        pixel_y=10,
+        pixel_w=120,
+        pixel_h=60,
+        uia_name="Кнопка",
+        uia_control_type="Group",
+    )
+    assert RuleDiscoveryService._default_sample_scope(small_group) == "region"
+
+
+def test_v031_generate_hydrates_partial_ai_rule_and_falls_back_on_empty_ai(tmp_env) -> None:
+    mode_flag = {"empty": False}
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        if ":generateContent" not in str(request.url):
+            return httpx.Response(404)
+        if mode_flag["empty"]:
+            res = {"summary": "Фильтрация списка чатов Telegram", "rules": []}
+        else:
+            res = {
+                "summary": "Фильтрация Telegram (частичная схема от ИИ)",
+                "rules": [
+                    {
+                        "kind": "blocked_window_region",
+                        "value": {"scope": "messages", "keywords": ["кликбейт"]},
+                        "confidence": 0.91,
+                        "reason": "Чаты и каналы Telegram",
+                    }
+                ],
+            }
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": json.dumps(res, ensure_ascii=False)}]}}],
+                "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 40},
+            },
+        )
+
+    backend = InMemorySecretBackend()
+    sec_mgr = SecretManager(backend, env_engine_keys={"google": "AIza-v031-key"})
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+    eng = GoogleGeminiEngine(secret_manager=sec_mgr, client=mock_http)
+    tmp_env.google_api_key = "AIza-v031-key"
+
+    app = create_app(env=tmp_env, secret_backend=backend, engines_override={"google": eng})
+    headers = {"X-ZeroNoise-Token": tmp_env.api_token}
+
+    with TestClient(app) as client:
+        # Case A: Gemini returns blocked_window_region missing process/rx/ry/rw/rh
+        r1 = client.post(
+            "/api/inspector/samples",
+            headers=headers,
+            json={
+                "process_name": "Telegram.exe",
+                "window_title": "Reg (6130)",
+                "hwnd": 724672,
+                "rx": 0.09,
+                "ry": 0.05,
+                "rw": 0.55,
+                "rh": 0.90,
+                "pixel_x": 100,
+                "pixel_y": 60,
+                "pixel_w": 680,
+                "pixel_h": 1077,
+                "uia_control_type": "Pane",
+            },
+        )
+        assert r1.status_code == 200
+        g1 = client.post(
+            "/api/blocking/generate",
+            headers=headers,
+            json={"description": "убери кликбейт в тг", "auto_apply": True},
+        )
+        assert g1.status_code == 200
+        d1 = g1.json()
+        assert d1["applied_count"] >= 1
+        assert any(p["rule_kind"] == "blocked_window_region" and p.get("human") for p in d1["proposals"])
+        parsed_r1 = parse_window_region_rule(d1["proposals"][0]["rule_value"])
+        assert parsed_r1 is not None and parsed_r1["process"] == "telegram.exe" and parsed_r1["scope"] == "messages"
+
+        # Clear rule for Case B
+        client.delete("/api/rules", headers=headers)
+        mode_flag["empty"] = True
+
+        # Case B: Gemini returns rules: [] alongside picked sample -> fallback produces real rule
+        r2 = client.post(
+            "/api/inspector/samples",
+            headers=headers,
+            json={
+                "process_name": "Telegram.exe",
+                "window_title": "Reg (6130)",
+                "hwnd": 724672,
+                "rx": 0.09,
+                "ry": 0.05,
+                "rw": 0.55,
+                "rh": 0.90,
+                "pixel_x": 100,
+                "pixel_y": 60,
+                "pixel_w": 680,
+                "pixel_h": 1077,
+                "uia_control_type": "Pane",
+            },
+        )
+        assert r2.status_code == 200
+        g2 = client.post(
+            "/api/blocking/generate",
+            headers=headers,
+            json={"description": "убери мемы и прогревы", "auto_apply": True},
+        )
+        assert g2.status_code == 200
+        d2 = g2.json()
+        assert d2["applied_count"] >= 1
+        reg_props = [p for p in d2["proposals"] if p["rule_kind"] == "blocked_window_region"]
+        assert reg_props and parse_window_region_rule(reg_props[0]["rule_value"])["scope"] == "messages"
+
+
+def test_v031_pipeline_compact_gadget_mask_opacity_and_clear_on_allow(tmp_env) -> None:
+    container = build_container(env=tmp_env, secret_backend=InMemorySecretBackend())
+    container.config_manager.update_windows({"mask_opacity": 0.37})
+    container.rule_store.add_rule(
+        kind="blocked_keyword",
+        value="Инфоцыганство",
+        origin="test",
+        confidence=1.0,
+        reason="Тест",
+    )
+
+    obs_block = Observation(
+        id="win_9991",
+        source="uia",
+        app_or_domain="Telegram.exe",
+        title="Инфоцыганство: купи курс",
+        hwnd=9991,
+        bbox=BBox(x=100, y=50, w=800, h=900),
+    )
+    dec1 = asyncio.run(container.pipeline.classify_batch([obs_block]))
+    assert dec1[0].verdict == "BLOCK"
+    objs = container.scene_hub.snapshot().objects
+    assert len(objs) == 1
+    assert objs[0].h <= 56  # Compact strip, NOT 900px full-window cover
+    assert abs(objs[0].opacity - 0.37) < 1e-4
+
+    obs_allow = Observation(
+        id="win_9991",
+        source="uia",
+        app_or_domain="Telegram.exe",
+        title="Рабочий чат Python",
+        hwnd=9991,
+        bbox=BBox(x=100, y=50, w=800, h=900),
+    )
+    dec2 = asyncio.run(container.pipeline.classify_batch([obs_allow]))
+    assert dec2[0].verdict == "ALLOW"
+    assert len(container.scene_hub.snapshot().objects) == 0
+
+
+def test_v031_inspector_chain_synthesizes_resizable_levels_from_giant_pane() -> None:
+    wb = BBox(x=50, y=40, w=700, h=1080)
+    raw = [
+        {"name": "", "control_type": "Pane", "bbox": {"x": 58, "y": 44, "w": 684, "h": 1072}},
+    ]
+    chain = NativeRegionInspectorOverlay._build_selectable_chain(wb, raw, 320, 400)
+    assert len(chain) >= 3
+    assert chain[0]["bbox"]["h"] < 150
+    areas = [c["bbox"]["w"] * c["bbox"]["h"] for c in chain]
+    assert areas == sorted(areas)
+    assert all((c["bbox"]["w"] * c["bbox"]["h"]) <= int(wb.w * wb.h * 0.78) for c in chain)

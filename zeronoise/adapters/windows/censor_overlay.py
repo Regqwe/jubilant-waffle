@@ -78,12 +78,15 @@ class LightCensorOverlayRenderer:
         self._scan_wake.set()
 
     def _effective_alpha(self, obj: dict[str, Any]) -> int:
-        base_op = float(obj.get("opacity", self._mask_opacity))
+        if obj.get("explicit_opacity") is not None:
+            base_op = float(obj["explicit_opacity"])
+        else:
+            base_op = float(self._mask_opacity)
         base_op = max(0.15, min(0.95, base_op))
         if self._censorship_mode == "soft_blur":
-            scaled = max(0.15, min(0.85, base_op * 0.72))
+            scaled = max(0.12, min(0.75, base_op * 0.65))
         elif self._censorship_mode == "focus_full":
-            scaled = max(0.25, min(0.88, base_op * 1.38))
+            scaled = max(0.22, min(0.92, base_op * 1.20))
         else:
             scaled = base_op
         return int(round(scaled * 255.0))
@@ -172,7 +175,7 @@ class LightCensorOverlayRenderer:
                 continue
             oid = f"reg_{entry.get('id', '')}"
             op = rule.get("opacity")
-            out[oid] = {
+            reg_obj: dict[str, Any] = {
                 "id": oid,
                 "target_hwnd": fg_info.hwnd,
                 "x": fg_info.bbox.x + int(float(rule["rx"]) * fg_info.bbox.w),
@@ -183,9 +186,11 @@ class LightCensorOverlayRenderer:
                 "badge_label": str(rule.get("label") or "Скрыто ZeroNoise")[:44],
                 "color": "#0e1a30",
                 "accent": "#38bdf8",
-                "opacity": float(op) if op is not None else base_opacity,
                 "click_through": True,
             }
+            if op is not None:
+                reg_obj["explicit_opacity"] = float(op)
+            out[oid] = reg_obj
         return out
 
     def _scan_messages_once(self) -> None:
@@ -239,7 +244,7 @@ class LightCensorOverlayRenderer:
             rule_kws = [str(k).strip().lower() for k in (rule.get("keywords") or []) if str(k).strip()]
             combined_kws = rule_kws + [k.lower() for k in policy_kws if k]
             use_abstract = bool(rule.get("abstract_prompt") or has_global_abstract)
-            rule_opacity = float(rule["opacity"]) if rule.get("opacity") is not None else base_opacity
+            explicit_op = float(rule["opacity"]) if rule.get("opacity") is not None else None
 
             items = UiaComReader.read_visible_messages_in_rect(fg.hwnd, (cx, cy, cw, ch))
             if not items:
@@ -254,7 +259,7 @@ class LightCensorOverlayRenderer:
                 matched_kw = next((k for k in combined_kws if k in low_txt), "")
                 if matched_kw:
                     oid = f"msg_{rid}_{idx}"
-                    new_masks[oid] = {
+                    mask_obj: dict[str, Any] = {
                         "id": oid,
                         "target_hwnd": fg.hwnd,
                         "x": int(item["x"]),
@@ -265,9 +270,11 @@ class LightCensorOverlayRenderer:
                         "badge_label": f"Скрыто ({matched_kw})"[:40],
                         "color": "#0e1a30",
                         "accent": "#38bdf8",
-                        "opacity": rule_opacity,
                         "click_through": True,
                     }
+                    if explicit_op is not None:
+                        mask_obj["explicit_opacity"] = explicit_op
+                    new_masks[oid] = mask_obj
                     continue
 
                 if use_abstract and client is not None:
@@ -276,7 +283,7 @@ class LightCensorOverlayRenderer:
                     if cached is not None and (now - cached[2]) < 300.0:
                         if cached[0] == "BLOCK":
                             oid = f"msg_{rid}_{idx}"
-                            new_masks[oid] = {
+                            mask_obj = {
                                 "id": oid,
                                 "target_hwnd": fg.hwnd,
                                 "x": int(item["x"]),
@@ -287,9 +294,11 @@ class LightCensorOverlayRenderer:
                                 "badge_label": f"Скрыто ИИ: {cached[1]}"[:44],
                                 "color": "#0e1a30",
                                 "accent": "#fcd34d",
-                                "opacity": rule_opacity,
                                 "click_through": True,
                             }
+                            if explicit_op is not None:
+                                mask_obj["explicit_opacity"] = explicit_op
+                            new_masks[oid] = mask_obj
                     else:
                         ai_needed.append((thash, txt, item))
 
@@ -321,7 +330,7 @@ class LightCensorOverlayRenderer:
                                 self._msg_verdict_cache.clear()
                             if verdict == "BLOCK":
                                 oid = f"msg_{rid}_ai_{i}"
-                                new_masks[oid] = {
+                                mask_obj = {
                                     "id": oid,
                                     "target_hwnd": fg.hwnd,
                                     "x": int(item["x"]),
@@ -332,9 +341,11 @@ class LightCensorOverlayRenderer:
                                     "badge_label": f"Скрыто ИИ: {cat}"[:44],
                                     "color": "#0e1a30",
                                     "accent": "#fcd34d",
-                                    "opacity": rule_opacity,
                                     "click_through": True,
                                 }
+                                if explicit_op is not None:
+                                    mask_obj["explicit_opacity"] = explicit_op
+                                new_masks[oid] = mask_obj
                 except Exception:
                     pass
 
@@ -420,6 +431,7 @@ class LightCensorOverlayRenderer:
                     self._mask_opacity = max(0.15, min(0.95, float(win["mask_opacity"])))
                 if isinstance(payload.get("window_region_rules"), list):
                     self._region_rules = list(payload["window_region_rules"])
+                self._scan_wake.set()
             elif etype == "scene.updated":
                 self._objects = {str(o["id"]): o for o in payload.get("objects", []) if isinstance(o, dict)}
             elif etype == "policy.updated":
@@ -433,6 +445,8 @@ class LightCensorOverlayRenderer:
                 if "custom_prompt" in payload:
                     self._custom_prompt = str(payload.get("custom_prompt") or "")
                 self._msg_verdict_cache.clear()
+                if self._filter_mode == "paused" or self._censorship_mode == "off":
+                    self._message_masks = {}
                 self._scan_wake.set()
             elif etype == "config.updated" and payload.get("section") == "windows":
                 cfg = payload.get("config") if isinstance(payload.get("config"), dict) else {}
@@ -441,6 +455,7 @@ class LightCensorOverlayRenderer:
             elif etype in {"rules.updated", "proposals.updated"}:
                 if isinstance(payload.get("window_region_rules"), list):
                     self._region_rules = list(payload["window_region_rules"])
+                self._scan_wake.set()
                 self._msg_verdict_cache.clear()
                 self._scan_wake.set()
             elif etype == "window.changed":

@@ -168,3 +168,53 @@ async def test_openai_compat_engine_isolation_and_registry() -> None:
             recent_examples=[],
         )
         assert out["o1"].verdict == "ALLOW"
+
+
+@pytest.mark.anyio
+async def test_google_gemini_decisions_404_falls_back_to_text_model() -> None:
+    mgr = SecretManager(InMemorySecretBackend(), env_engine_keys={"google": "AIza-fallback-123"})
+    policy = load_defaults(CONFIG_DIR).policy
+    profile = policy.engines["google"]
+    calls = {"decisions": 0, "generate": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/v1beta/decisions"):
+            calls["decisions"] += 1
+            return httpx.Response(404, json={"error": {"message": "Model not found"}})
+        if ":generateContent" in url:
+            calls["generate"] += 1
+            payload = {
+                "results": [
+                    {
+                        "id": "m1",
+                        "verdict": "BLOCK",
+                        "noise_score": 0.91,
+                        "confidence": 0.89,
+                        "category": "кликбейт",
+                        "reason": "Обещание лёгкого заработка",
+                    }
+                ]
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [{"content": {"parts": [{"text": json.dumps(payload, ensure_ascii=False)}]}}],
+                    "usageMetadata": {"promptTokenCount": 80, "candidatesTokenCount": 25},
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        eng = GoogleGeminiEngine(secret_manager=mgr, client=http_client)
+        res = await eng.classify_batch(
+            [Observation(id="m1", source="uia", app_or_domain="Telegram.exe", title="550 000 Р без границ")],
+            policy=policy,
+            profile=profile,
+            recent_examples=[],
+        )
+        assert calls["decisions"] == 1
+        assert calls["generate"] == 1
+        assert "m1" in res
+        assert res["m1"].verdict == "BLOCK"
+        assert res["m1"].category == "кликбейт"

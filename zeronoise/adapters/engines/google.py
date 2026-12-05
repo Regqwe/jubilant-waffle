@@ -536,16 +536,23 @@ class GoogleGeminiEngine(BaseHttpEngine):
         if not api_key or not items:
             return {}
 
+        merged: dict[str, AiJudgment] = {}
+        remaining = list(items)
         if (profile.decision_model or "").startswith("gemini-decision"):
-            return await self.decide_batch(
-                items,
+            dec_res = await self.decide_batch(
+                remaining,
                 policy=policy,
                 profile=profile,
                 recent_examples=recent_examples,
             )
+            if dec_res:
+                merged.update(dec_res)
+                remaining = [obs for obs in remaining if obs.id not in merged]
+            if not remaining:
+                return merged
 
-        text_items = [obs for obs in items if not obs.image_b64]
-        vision_items = [obs for obs in items if obs.image_b64]
+        text_items = [obs for obs in remaining if not obs.image_b64]
+        vision_items = [obs for obs in remaining if obs.image_b64]
 
         tasks = []
         if text_items:
@@ -571,7 +578,6 @@ class GoogleGeminiEngine(BaseHttpEngine):
                 )
             )
 
-        merged: dict[str, AiJudgment] = {}
         for sub in await asyncio.gather(*tasks):
             merged.update(sub)
         return merged

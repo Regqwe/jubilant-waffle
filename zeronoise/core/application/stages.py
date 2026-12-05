@@ -314,14 +314,13 @@ class AiProviderStage(BaseDecisionStage):
             recent_examples=recent_fb,
         )
 
-        is_decision_model = (ctx.profile.decision_model or "").startswith("gemini-decision") and ctx.engine.provider_id == "google"
         distill_min_conf = ctx.policy.thresholds.distill_min_confidence
         for obs in cloud_candidates:
             j = judgments.get(obs.id)
             if j is not None:
                 if obs.image_b64:
                     layer = f"{ctx.engine.provider_id}:vision"
-                elif is_decision_model:
+                elif str(j.reason or "").startswith("Decisions API"):
                     layer = f"{ctx.engine.provider_id}:decision"
                 else:
                     layer = f"{ctx.engine.provider_id}:text"

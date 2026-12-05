@@ -612,10 +612,10 @@ class UiaComReader:
         hwnd: int,
         clip_rect: tuple[int, int, int, int],
         *,
-        max_nodes: int = 240,
+        max_nodes: int = 360,
         max_items: int = 35,
     ) -> list[dict[str, Any]]:
-        """Scans visible ControlView items overlapping clip_rect inside hwnd for per-message filtering."""
+        """Scans visible ControlView items inside clip_rect via spatial ElementFromPoint grid + BFS."""
         if sys.platform != "win32" or not hwnd:
             return []
         cx, cy, cw, ch = clip_rect
@@ -659,6 +659,13 @@ class UiaComReader:
             )
             return nm, ct_val, box
 
+        def _get_parent(wv, node: ctypes.c_void_p) -> ctypes.c_void_p:
+            out = ctypes.c_void_p()
+            hr = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                wv[3]
+            )(walker, node, ctypes.byref(out))
+            return out if hr == 0 else ctypes.c_void_p()
+
         def _first_child(wv, parent: ctypes.c_void_p) -> ctypes.c_void_p:
             out = ctypes.c_void_p()
             hr = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
@@ -673,7 +680,7 @@ class UiaComReader:
             )(walker, node, ctypes.byref(out))
             return out if hr == 0 else ctypes.c_void_p()
 
-        def _collect_child_text(wv, parent: ctypes.c_void_p, limit: int = 8) -> str:
+        def _collect_child_text(wv, parent: ctypes.c_void_p, limit: int = 10) -> str:
             parts: list[str] = []
             ch_ptr = _first_child(wv, parent)
             steps = 0
@@ -686,6 +693,45 @@ class UiaComReader:
                 ch_ptr = _next_sibling(wv, ch_ptr)
             return " ".join(parts)
 
+        results: list[dict[str, Any]] = []
+        seen_keys: set[tuple[int, int, int, int]] = set()
+        # ListItem=50007, Text=50020, Group=50026, Custom=50025, DataItem=50029
+        _ITEM_TYPES = {50007, 50025, 50026, 50029, 50020}
+
+        def _try_append(wv, elem: ctypes.c_void_p, nm: str, ct_val: int, box: tuple[int, int, int, int] | None) -> bool:
+            if box is None or ct_val not in _ITEM_TYPES:
+                return False
+            bx, by, bw, bh = box
+            if bw < 60 or bh < 20 or bh > int(ch * 0.72):
+                return False
+            ix0 = max(cx, bx)
+            iy0 = max(cy, by)
+            ix1 = min(cx2, bx + bw)
+            iy1 = min(cy2, by + bh)
+            rw, rh = ix1 - ix0, iy1 - iy0
+            if rw < 40 or rh < 18:
+                return False
+            key = (ix0 // 8, iy0 // 8, rw // 8, rh // 8)
+            if key in seen_keys:
+                return True
+            text = (nm or "").strip()
+            if not text and ct_val in {50007, 50025, 50026, 50029}:
+                text = _collect_child_text(wv, elem, limit=10)
+            if not text or len(text) < 3:
+                return False
+            seen_keys.add(key)
+            results.append(
+                {
+                    "text": text[:600],
+                    "control_type": cls._CONTROL_TYPE_NAMES.get(ct_val, str(ct_val)),
+                    "x": ix0,
+                    "y": iy0,
+                    "w": rw,
+                    "h": rh,
+                }
+            )
+            return True
+
         try:
             clsid = _to_guid(cls._CLSID_CUIA8)
             iid = _to_guid(cls._IID_IUIA)
@@ -693,6 +739,45 @@ class UiaComReader:
             if hr != 0 or not uia.value:
                 return []
             uv = _vt(uia)
+            hr_w = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(uv[14])(
+                uia, ctypes.byref(walker)
+            )
+            if hr_w != 0 or not walker.value:
+                return []
+            wv = _vt(walker)
+
+            # 1. Fast spatial ElementFromPoint grid inside clip_rect (reaches deep Chromium/Telegram messages cleanly)
+            step_y = max(48, ch // 10)
+            xs = [cx + max(16, int(cw * 0.30)), cx + max(24, int(cw * 0.65))]
+            ys = list(range(cy + 24, cy2 - 12, step_y))[:10]
+            efp_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.POINT, ctypes.POINTER(ctypes.c_void_p))(uv[7])
+            for py in ys:
+                if len(results) >= max_items:
+                    break
+                for px in xs:
+                    if len(results) >= max_items:
+                        break
+                    hit = ctypes.c_void_p()
+                    if efp_fn(uia, wintypes.POINT(int(px), int(py)), ctypes.byref(hit)) != 0 or not hit.value:
+                        continue
+                    to_release.append(hit)
+                    cur = hit
+                    for _ in range(5):
+                        nm, ct_val, box = _get_props(cur)
+                        if ct_val == 50032:  # Window root
+                            break
+                        if _try_append(wv, cur, nm, ct_val, box):
+                            break
+                        parent = _get_parent(wv, cur)
+                        if not parent.value:
+                            break
+                        to_release.append(parent)
+                        cur = parent
+
+            if len(results) >= max_items:
+                return results
+
+            # 2. Structural ControlView BFS fallback
             root = ctypes.c_void_p()
             hr_root = ctypes.WINFUNCTYPE(
                 ctypes.c_long,
@@ -701,59 +786,22 @@ class UiaComReader:
                 ctypes.POINTER(ctypes.c_void_p),
             )(uv[6])(uia, wintypes.HWND(hwnd), ctypes.byref(root))
             if hr_root != 0 or not root.value:
-                return []
+                return results
             to_release.append(root)
 
-            hr_w = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(uv[14])(
-                uia, ctypes.byref(walker)
-            )
-            if hr_w != 0 or not walker.value:
-                return []
-            wv = _vt(walker)
-
-            results: list[dict[str, Any]] = []
             queue: list[ctypes.c_void_p] = [root]
             visited = 0
-            # ListItem=50007, Text=50020, Group=50026, Custom=50025, DataItem=50029
-            _ITEM_TYPES = {50007, 50025, 50026, 50029, 50020}
-
             while queue and visited < max_nodes and len(results) < max_items:
                 cur = queue.pop(0)
                 visited += 1
                 nm, ct_val, box = _get_props(cur)
                 if box is not None and box[2] > 0 and box[3] > 0:
                     bx, by, bw, bh = box
-                    # Prune subtrees outside clip_rect
                     if bx >= cx2 or by >= cy2 or (bx + bw) <= cx or (by + bh) <= cy:
                         continue
-                    is_candidate_leaf = (
-                        cur is not root
-                        and ct_val in _ITEM_TYPES
-                        and bw >= 60
-                        and 20 <= bh <= int(ch * 0.72)
-                    )
-                    if is_candidate_leaf:
-                        text = (nm or "").strip()
-                        if not text and ct_val in {50007, 50025, 50026, 50029}:
-                            text = _collect_child_text(wv, cur)
-                        if text and len(text) >= 3:
-                            ix0 = max(cx, bx)
-                            iy0 = max(cy, by)
-                            ix1 = min(cx2, bx + bw)
-                            iy1 = min(cy2, by + bh)
-                            if (ix1 - ix0) >= 40 and (iy1 - iy0) >= 18:
-                                results.append(
-                                    {
-                                        "text": text[:600],
-                                        "control_type": cls._CONTROL_TYPE_NAMES.get(ct_val, str(ct_val)),
-                                        "x": ix0,
-                                        "y": iy0,
-                                        "w": ix1 - ix0,
-                                        "h": iy1 - iy0,
-                                    }
-                                )
-                                if ct_val in {50007, 50029}:
-                                    continue
+                    if cur is not root and _try_append(wv, cur, nm, ct_val, box):
+                        if ct_val in {50007, 50029}:
+                            continue
 
                 ch_ptr = _first_child(wv, cur)
                 while ch_ptr.value and (visited + len(queue)) < max_nodes:
@@ -763,7 +811,7 @@ class UiaComReader:
 
             return results
         except Exception:
-            return []
+            return results
         finally:
             for item in to_release:
                 _release(item)
