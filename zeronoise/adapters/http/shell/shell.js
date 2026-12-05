@@ -16,6 +16,7 @@
   let cachedLogEntries = [];
   let sampleScopes = {};
   let lastPreviewPlan = null;
+  let loadedMaskPhotoSig = null;
 
   function scheduleRefresh(delayMs = 350) {
     if (refreshTimer !== null) return;
@@ -571,6 +572,46 @@
       setFieldIfIdle("maskOpacitySlider", maskPct);
       document.getElementById("maskOpacityVal").textContent = `${maskPct}%`;
 
+      const darkPct = Math.round(Number(winCfg && winCfg.mask_darkness !== undefined ? winCfg.mask_darkness : 0.75) * 100);
+      setFieldIfIdle("maskDarknessSlider", darkPct);
+      document.getElementById("maskDarknessVal").textContent = `${darkPct}%`;
+
+      const photoName = String((winCfg && winCfg.mask_image_name) || "");
+      const photoEnabled = Boolean(winCfg && winCfg.mask_image_enabled);
+      const chkPhoto = document.getElementById("chkMaskPhotoEnabled");
+      if (chkPhoto && document.activeElement !== chkPhoto) {
+        chkPhoto.checked = photoEnabled;
+      }
+      const lblPhoto = document.getElementById("maskPhotoLabel");
+      const thumbPhoto = document.getElementById("maskPhotoThumb");
+      const btnClearPhoto = document.getElementById("btnClearMaskPhoto");
+      if (lblPhoto) {
+        lblPhoto.textContent = photoName ? `${photoName}${photoEnabled ? " (активно)" : " (выкл)"}` : "Фото не выбрано";
+      }
+      if (btnClearPhoto) {
+        btnClearPhoto.classList.toggle("hidden", !photoName);
+      }
+      if (!photoName) {
+        loadedMaskPhotoSig = "";
+        if (thumbPhoto) {
+          thumbPhoto.classList.add("hidden");
+          thumbPhoto.removeAttribute("src");
+        }
+      } else if (loadedMaskPhotoSig !== photoName) {
+        loadedMaskPhotoSig = photoName;
+        api("/api/windows/mask-image")
+          .then((imgData) => {
+            if (!thumbPhoto) return;
+            if (imgData && imgData.exists && imgData.preview_b64) {
+              thumbPhoto.src = `data:image/png;base64,${imgData.preview_b64}`;
+              thumbPhoto.classList.remove("hidden");
+            } else {
+              thumbPhoto.classList.add("hidden");
+            }
+          })
+          .catch(() => {});
+      }
+
       const agent = status.agent || {};
       document.getElementById("btnToggleFrame").classList.toggle("active", Boolean(agent.frame_visible));
       document.getElementById("btnTogglePet").classList.toggle("active", agent.pet_visible !== false);
@@ -730,6 +771,86 @@
       method: "PUT",
       body: JSON.stringify({ mask_opacity: Number(slider.value) / 100.0 }),
     });
+    await refreshAll();
+  });
+
+  const darkSlider = document.getElementById("maskDarknessSlider");
+  darkSlider.addEventListener("input", () => {
+    document.getElementById("maskDarknessVal").textContent = `${darkSlider.value}%`;
+  });
+  darkSlider.addEventListener("change", async () => {
+    await api("/api/windows/config", {
+      method: "PUT",
+      body: JSON.stringify({ mask_darkness: Number(darkSlider.value) / 100.0 }),
+    });
+    await refreshAll();
+  });
+
+  const maskPhotoInput = document.getElementById("maskPhotoInput");
+  document.getElementById("btnPickMaskPhoto").addEventListener("click", () => {
+    maskPhotoInput.click();
+  });
+
+  function convertImageFileToPngBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error("Неподдерживаемый формат изображения"));
+        img.onload = () => {
+          const maxEdge = 720;
+          const scale = Math.min(1, maxEdge / Math.max(img.width || 1, img.height || 1));
+          const cw = Math.max(16, Math.round((img.width || 16) * scale));
+          const ch = Math.max(16, Math.round((img.height || 16) * scale));
+          const canvas = document.createElement("canvas");
+          canvas.width = cw;
+          canvas.height = ch;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            reject(new Error("Canvas недоступен"));
+            return;
+          }
+          ctx.drawImage(img, 0, 0, cw, ch);
+          const dataUrl = canvas.toDataURL("image/png");
+          const b64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
+          resolve(b64);
+        };
+        img.src = String(reader.result || "");
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  maskPhotoInput.addEventListener("change", async () => {
+    const file = maskPhotoInput.files && maskPhotoInput.files[0];
+    if (!file) return;
+    showError("");
+    try {
+      const b64 = await convertImageFileToPngBase64(file);
+      loadedMaskPhotoSig = null;
+      await api("/api/windows/mask-image", {
+        method: "POST",
+        body: JSON.stringify({ image_b64: b64, filename: file.name || "frame.png" }),
+      });
+      maskPhotoInput.value = "";
+      await refreshAll();
+    } catch (err) {
+      showError(err.message);
+    }
+  });
+
+  document.getElementById("chkMaskPhotoEnabled").addEventListener("change", async (e) => {
+    await api("/api/windows/config", {
+      method: "PUT",
+      body: JSON.stringify({ mask_image_enabled: Boolean(e.target.checked) }),
+    });
+    await refreshAll();
+  });
+
+  document.getElementById("btnClearMaskPhoto").addEventListener("click", async () => {
+    loadedMaskPhotoSig = null;
+    await api("/api/windows/mask-image", { method: "DELETE" });
     await refreshAll();
   });
 

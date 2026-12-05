@@ -145,6 +145,9 @@
     ],
     "overlay_hotkey": "Ctrl+Alt+Z",
     "mask_opacity": 0.42,
+    "mask_darkness": 0.75,
+    "mask_image_enabled": false,
+    "mask_image_name": "",
     "hygiene_tweaks": [
       {
         "id": "cdm_start_suggestions",

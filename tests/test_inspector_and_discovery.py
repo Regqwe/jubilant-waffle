@@ -12,6 +12,7 @@ import httpx
 from tests.conftest import InMemorySecretBackend
 from zeronoise.adapters.dpapi_secrets import SecretManager
 from zeronoise.adapters.engines.google import GoogleGeminiEngine
+from zeronoise.adapters.windows.glass_renderer import render_glass_border_strip_bgra
 from zeronoise.adapters.windows.region_inspector import (
     NativeRegionInspectorOverlay,
     render_inspector_overlay_bgra,
@@ -19,8 +20,10 @@ from zeronoise.adapters.windows.region_inspector import (
 )
 from zeronoise.adapters.windows.win32_common import (
     crop_and_downscale_bgra,
+    decode_png_to_bgra,
     encode_bgra_to_png,
     make_frosted_glass_mask_bgra,
+    render_photo_mask_bgra,
     render_text_badge_bgra,
 )
 from zeronoise.bootstrap import build_container, create_app
@@ -134,6 +137,10 @@ def test_unified_shell_settings_keys_runtime_and_csp(tmp_env) -> None:
         assert "btnGenerate" in html_text
         assert "btnPreviewPlan" in html_text
         assert "maskOpacitySlider" in html_text
+        assert "maskDarknessSlider" in html_text
+        assert "btnPickMaskPhoto" in html_text
+        assert "maskPhotoInput" in html_text
+        assert "chkMaskPhotoEnabled" in html_text
         assert "chkAbstractEnabled" in html_text
         assert "planPreviewBox" in html_text
         assert "btnTestAbstract" in html_text
@@ -737,3 +744,90 @@ def test_v031_inspector_chain_synthesizes_resizable_levels_from_giant_pane() -> 
     areas = [c["bbox"]["w"] * c["bbox"]["h"] for c in chain]
     assert areas == sorted(areas)
     assert all((c["bbox"]["w"] * c["bbox"]["h"]) <= int(wb.w * wb.h * 0.78) for c in chain)
+
+
+def _mean_rgb_luminance(bgra: bytes) -> float:
+    total = 0
+    pixels = len(bgra) // 4
+    for i in range(0, len(bgra), 4):
+        total += bgra[i] + bgra[i + 1] + bgra[i + 2]
+    return total / float(max(1, pixels * 3))
+
+
+def test_v032_ten_x_darkening_and_photo_mask_renderer() -> None:
+    # 1. Frosted glass mask 10x darkening (darkness=0.0 vs darkness=1.0)
+    bright_glass = make_frosted_glass_mask_bgra(64, 48, fill_rgb=(140, 180, 220), alpha=200, border_rgb=(200, 220, 250), darkness=0.0)
+    dark_glass = make_frosted_glass_mask_bgra(64, 48, fill_rgb=(140, 180, 220), alpha=200, border_rgb=(200, 220, 250), darkness=1.0)
+    lum_b = _mean_rgb_luminance(bright_glass)
+    lum_d = _mean_rgb_luminance(dark_glass)
+    assert lum_b > 0 and (lum_b / max(0.01, lum_d)) >= 8.5
+
+    # 2. Screen perimeter glass strip 10x darkening
+    strip_bright = render_glass_border_strip_bgra(120, 5, edge="top", theme="newyear_glass", filter_mode="focus", agent_mode="sleep", darkness=0.0)
+    strip_dark = render_glass_border_strip_bgra(120, 5, edge="top", theme="newyear_glass", filter_mode="focus", agent_mode="sleep", darkness=1.0)
+    assert _mean_rgb_luminance(strip_bright) / max(0.01, _mean_rgb_luminance(strip_dark)) >= 8.5
+
+    # 3. Encode -> decode PNG -> render_photo_mask_bgra with 10x darkening
+    src_px = bytes([80, 160, 240, 255] * (40 * 30))
+    png = encode_bgra_to_png(40, 30, src_px)
+    decoded = decode_png_to_bgra(png)
+    assert decoded is not None
+    dw, dh, d_bgra = decoded
+    assert dw == 40 and dh == 30 and len(d_bgra) == 40 * 30 * 4
+
+    photo_bright = render_photo_mask_bgra(80, 50, dw, dh, d_bgra, alpha=200, darkness=0.0)
+    photo_dark = render_photo_mask_bgra(80, 50, dw, dh, d_bgra, alpha=200, darkness=1.0)
+    assert len(photo_bright) == 80 * 50 * 4
+    assert len(photo_dark) == 80 * 50 * 4
+    assert _mean_rgb_luminance(photo_bright) / max(0.01, _mean_rgb_luminance(photo_dark)) >= 8.5
+
+
+def test_v032_mask_darkness_config_and_mask_image_api(tmp_env) -> None:
+    app = create_app(env=tmp_env, secret_backend=InMemorySecretBackend())
+    headers = {"X-ZeroNoise-Token": tmp_env.api_token}
+
+    with TestClient(app) as client:
+        r_cfg = client.put(
+            "/api/windows/config",
+            headers=headers,
+            json={"mask_darkness": 1.0, "mask_opacity": 1.0},
+        )
+        assert r_cfg.status_code == 200
+        d_cfg = r_cfg.json()
+        assert abs(float(d_cfg["mask_darkness"]) - 1.0) < 1e-6
+        assert abs(float(d_cfg["mask_opacity"]) - 1.0) < 1e-6
+
+        # Invalid non-PNG rejected with 400
+        r_bad = client.post(
+            "/api/windows/mask-image",
+            headers=headers,
+            json={"image_b64": base64.b64encode(b"not-a-png").decode("ascii"), "filename": "bad.jpg"},
+        )
+        assert r_bad.status_code == 400
+
+        # Upload valid PNG
+        png = encode_bgra_to_png(24, 24, bytes([40, 120, 220, 255] * (24 * 24)))
+        r_up = client.post(
+            "/api/windows/mask-image",
+            headers=headers,
+            json={
+                "image_b64": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
+                "filename": "custom_cover.png",
+            },
+        )
+        assert r_up.status_code == 200
+        assert r_up.json()["saved"] is True
+        assert r_up.json()["filename"] == "custom_cover.png"
+
+        r_get = client.get("/api/windows/mask-image", headers=headers)
+        assert r_get.status_code == 200
+        g_data = r_get.json()
+        assert g_data["exists"] is True
+        assert g_data["enabled"] is True
+        assert g_data["filename"] == "custom_cover.png"
+        assert g_data["preview_b64"]
+
+        r_del = client.delete("/api/windows/mask-image", headers=headers)
+        assert r_del.status_code == 200 and r_del.json()["removed"] is True
+        r_get2 = client.get("/api/windows/mask-image", headers=headers)
+        assert r_get2.status_code == 200 and r_get2.json()["exists"] is False

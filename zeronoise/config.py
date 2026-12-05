@@ -303,7 +303,10 @@ class WindowsConfig(BaseModel):
     notifications_mode: NotificationMode
     notifications_critical_apps: list[str]
     overlay_hotkey: str
-    mask_opacity: float = Field(ge=0.15, le=0.95)
+    mask_opacity: float = Field(ge=0.15, le=1.0)
+    mask_darkness: float = Field(ge=0.0, le=1.0)
+    mask_image_enabled: bool
+    mask_image_name: str
     hygiene_tweaks: list[HygieneTweakConfig]
 
     @model_validator(mode="after")
@@ -311,6 +314,7 @@ class WindowsConfig(BaseModel):
         self.uia_allowed_processes = _clean_list(self.uia_allowed_processes)
         self.notifications_critical_apps = _clean_list(self.notifications_critical_apps)
         self.overlay_hotkey = (self.overlay_hotkey or "").strip()
+        self.mask_image_name = (self.mask_image_name or "").strip()[:120]
         return self
 
     def to_dict(self) -> dict[str, Any]:

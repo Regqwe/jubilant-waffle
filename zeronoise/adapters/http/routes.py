@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
 from pathlib import Path
 import secrets
@@ -37,6 +38,7 @@ from zeronoise.adapters.http.schemas import (
     InspectionSampleCreateDTO,
     InspectionSampleNoteDTO,
     InspectorAnalyzeDTO,
+    MaskImageUploadDTO,
     NotificationIngestDTO,
     OverlayObjectCreateDTO,
     PolicyPatchDTO,
@@ -714,6 +716,89 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
             HubEvent(type="config.updated", topic="config", source="http", payload={"section": "windows", "config": payload})
         )
         return payload
+
+    @app.get("/api/windows/mask-image", dependencies=[auth_dep])
+    def get_mask_image() -> dict[str, Any]:
+        win = container.config_manager.get_windows()
+        path = container.config_manager.data_dir / "mask_frame.png"
+        exists = path.is_file()
+        preview_b64 = ""
+        if exists:
+            try:
+                preview_b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+            except OSError:
+                exists = False
+        return {
+            "exists": exists,
+            "enabled": bool(win.mask_image_enabled and exists),
+            "filename": win.mask_image_name,
+            "preview_b64": preview_b64,
+        }
+
+    @app.post("/api/windows/mask-image", dependencies=[auth_dep])
+    def upload_mask_image(req: MaskImageUploadDTO) -> dict[str, Any]:
+        raw_str = (req.image_b64 or "").strip()
+        if "," in raw_str and raw_str.lower().startswith("data:image/"):
+            raw_str = raw_str.split(",", 1)[1].strip()
+        try:
+            raw_bytes = base64.b64decode(raw_str, validate=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Некорректные base64-данные изображения") from exc
+        if not raw_bytes or len(raw_bytes) > 8 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="Изображение должно быть от 1 байта до 8 МБ")
+        if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise HTTPException(status_code=400, detail="Поддерживается PNG-изображение с заголовком PNG")
+
+        dest = container.config_manager.data_dir / "mask_frame.png"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dest = dest.with_suffix(".png.tmp")
+        tmp_dest.write_bytes(raw_bytes)
+        tmp_dest.replace(dest)
+
+        clean_name = Path(req.filename or "frame.png").name.strip()[:100] or "frame.png"
+        updated = container.config_manager.update_windows(
+            {"mask_image_enabled": True, "mask_image_name": clean_name}
+        )
+        cfg_payload = updated.to_dict()
+        cfg_payload["mask_image_rev"] = int(time.time() * 1000)
+        container.data_hub.publish(
+            HubEvent(
+                type="config.updated",
+                topic="config",
+                source="http",
+                payload={"section": "windows", "config": cfg_payload},
+            )
+        )
+        container.log_hub.emit("INFO", "filter", f"Фото для рамки обновлено: {clean_name}")
+        return {
+            "saved": True,
+            "enabled": True,
+            "filename": clean_name,
+            "size_bytes": len(raw_bytes),
+        }
+
+    @app.delete("/api/windows/mask-image", dependencies=[auth_dep])
+    def delete_mask_image() -> dict[str, Any]:
+        dest = container.config_manager.data_dir / "mask_frame.png"
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        updated = container.config_manager.update_windows(
+            {"mask_image_enabled": False, "mask_image_name": ""}
+        )
+        cfg_payload = updated.to_dict()
+        cfg_payload["mask_image_rev"] = int(time.time() * 1000)
+        container.data_hub.publish(
+            HubEvent(
+                type="config.updated",
+                topic="config",
+                source="http",
+                payload={"section": "windows", "config": cfg_payload},
+            )
+        )
+        container.log_hub.emit("INFO", "filter", "Фото для рамки удалено")
+        return {"removed": True}
 
     @app.get("/api/hygiene/audit", dependencies=[auth_dep])
     async def hygiene_audit() -> dict[str, Any]:

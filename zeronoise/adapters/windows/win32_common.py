@@ -872,6 +872,46 @@ def render_text_badge_bgra(
     return bytes(buf)
 
 
+def _composite_mask_label(
+    buf: bytearray,
+    w: int,
+    h: int,
+    label: str,
+    *,
+    lum: float = 1.0,
+    dark_pill: bool = False,
+) -> None:
+    if not label or w < 120 or h < 26:
+        return
+    if dark_pill:
+        pill_h = min(h - 2, 26)
+        for y in range(2, pill_h):
+            row_off = y * w * 4
+            for x in range(2, w - 2):
+                off = row_off + x * 4
+                buf[off] = (buf[off] * 90) // 255
+                buf[off + 1] = (buf[off + 1] * 90) // 255
+                buf[off + 2] = (buf[off + 2] * 90) // 255
+                buf[off + 3] = max(buf[off + 3], 185)
+    mask = _rasterize_text_alpha(w, min(h, 30), label, font_px=13, pad_x=10, center=False)
+    if mask is not None:
+        text_lum = max(0.45, 0.35 + 0.65 * max(0.10, float(lum)))
+        tr = int(round(224 * text_lum))
+        tg = int(round(242 * text_lum))
+        tb = int(round(254 * text_lum))
+        for i, cov in enumerate(mask):
+            if cov == 0:
+                continue
+            off = i * 4
+            a_src = (cov / 255.0) * 0.92
+            inv = 1.0 - a_src
+            db, dg, dr, da = buf[off], buf[off + 1], buf[off + 2], buf[off + 3]
+            buf[off] = min(255, int(tb * a_src + db * inv))
+            buf[off + 1] = min(255, int(tg * a_src + dg * inv))
+            buf[off + 2] = min(255, int(tr * a_src + dr * inv))
+            buf[off + 3] = min(255, int(255.0 * a_src + da * inv))
+
+
 def make_frosted_glass_mask_bgra(
     w: int,
     h: int,
@@ -880,44 +920,294 @@ def make_frosted_glass_mask_bgra(
     alpha: int = 107,
     border_rgb: tuple[int, int, int] = (56, 189, 248),
     label: str = "",
+    darkness: float = 0.75,
 ) -> bytes:
-    """Creates a translucent frosted glass mask with a subtle top highlight and optional pill label."""
+    """Creates a translucent or darkened frosted glass mask with adjustable darkness (up to 10x)."""
     w = max(20, int(w))
     h = max(18, int(h))
-    a = max(25, min(245, int(alpha)))
+    a = max(25, min(255, int(alpha)))
+    d = max(0.0, min(1.0, float(darkness)))
+    lum = max(0.10, 1.0 - 0.90 * d)
+    dim_fill = (
+        int(round(fill_rgb[0] * lum)),
+        int(round(fill_rgb[1] * lum)),
+        int(round(fill_rgb[2] * lum)),
+    )
+    dim_border = (
+        int(round(border_rgb[0] * lum)),
+        int(round(border_rgb[1] * lum)),
+        int(round(border_rgb[2] * lum)),
+    )
     buf = bytearray(
         make_premultiplied_panel_bgra(
             w,
             h,
-            fill_rgb=fill_rgb,
+            fill_rgb=dim_fill,
             alpha=a,
-            border_rgb=border_rgb,
+            border_rgb=dim_border,
             border_px=1,
         )
     )
-    # Soft frosted top highlight line (y == 1)
+    # Soft frosted top highlight line (y == 1) scaled by lum
     if h > 6 and w > 6:
-        spec_a = min(230, max(90, a + 45))
-        spec_px = bytes(((255 * spec_a) // 255, (248 * spec_a) // 255, (235 * spec_a) // 255, spec_a))
+        spec_a = max(12, int(round(min(230, max(90, a + 45)) * lum)))
+        sr = int(round(235 * lum))
+        sg = int(round(248 * lum))
+        sb = int(round(255 * lum))
+        spec_px = bytes(((sb * spec_a) // 255, (sg * spec_a) // 255, (sr * spec_a) // 255, spec_a))
         row_off = w * 4 + 4
-        span_len = (w - 2)
+        span_len = w - 2
         buf[row_off : row_off + span_len * 4] = spec_px * span_len
 
-    if label and w >= 120 and h >= 26:
-        mask = _rasterize_text_alpha(w, min(h, 30), label, font_px=13, pad_x=10, center=False)
-        if mask is not None:
-            tr, tg, tb = 224, 242, 254
-            for i, cov in enumerate(mask):
-                if cov == 0:
-                    continue
-                off = i * 4
-                a_src = (cov / 255.0) * 0.92
-                inv = 1.0 - a_src
-                db, dg, dr, da = buf[off], buf[off + 1], buf[off + 2], buf[off + 3]
-                buf[off] = min(255, int(tb * a_src + db * inv))
-                buf[off + 1] = min(255, int(tg * a_src + dg * inv))
-                buf[off + 2] = min(255, int(tr * a_src + dr * inv))
-                buf[off + 3] = min(255, int(255.0 * a_src + da * inv))
+    _composite_mask_label(buf, w, h, label, lum=lum, dark_pill=False)
+    return bytes(buf)
+
+
+def decode_png_to_bgra(png_bytes: bytes) -> tuple[int, int, bytes] | None:
+    """Pure-Python decoder for non-interlaced 8-bit RGB/RGBA PNGs returning straight BGRA bytes."""
+    if not png_bytes or len(png_bytes) < 33 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    w = h = color_type = 0
+    idat_parts: list[bytes] = []
+    while pos + 12 <= len(png_bytes):
+        chunk_len = int.from_bytes(png_bytes[pos : pos + 4], "big")
+        ctype = png_bytes[pos + 4 : pos + 8]
+        data_start = pos + 8
+        data_end = data_start + chunk_len
+        if data_end + 4 > len(png_bytes):
+            return None
+        chunk_data = png_bytes[data_start:data_end]
+        pos = data_end + 4
+        if ctype == b"IHDR":
+            if len(chunk_data) != 13:
+                return None
+            w, h, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", chunk_data)
+            if w < 1 or h < 1 or w > 4096 or h > 4096:
+                return None
+            if bit_depth != 8 or color_type not in (2, 6) or comp != 0 or flt != 0 or interlace != 0:
+                return None
+        elif ctype == b"IDAT":
+            idat_parts.append(chunk_data)
+        elif ctype == b"IEND":
+            break
+
+    if w <= 0 or h <= 0 or not idat_parts:
+        return None
+    try:
+        raw = zlib.decompress(b"".join(idat_parts))
+    except Exception:
+        return None
+
+    bpp = 3 if color_type == 2 else 4
+    stride = w * bpp
+    if len(raw) != h * (1 + stride):
+        return None
+
+    recon = bytearray(h * stride)
+    prev_row = bytearray(stride)
+    for y in range(h):
+        src_row_off = y * (1 + stride)
+        ftype = raw[src_row_off]
+        scan = raw[src_row_off + 1 : src_row_off + 1 + stride]
+        cur_row = bytearray(stride)
+        if ftype == 0:
+            cur_row[:] = scan
+        elif ftype == 1:
+            for i in range(stride):
+                left = cur_row[i - bpp] if i >= bpp else 0
+                cur_row[i] = (scan[i] + left) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                cur_row[i] = (scan[i] + prev_row[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = cur_row[i - bpp] if i >= bpp else 0
+                cur_row[i] = (scan[i] + ((left + prev_row[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = cur_row[i - bpp] if i >= bpp else 0
+                b = prev_row[i]
+                c = prev_row[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa = abs(p - a)
+                pb = abs(p - b)
+                pc = abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                cur_row[i] = (scan[i] + pr) & 0xFF
+        else:
+            return None
+        recon[y * stride : (y + 1) * stride] = cur_row
+        prev_row = cur_row
+
+    out = bytearray(w * h * 4)
+    if bpp == 4:
+        out[0::4] = recon[2::4]
+        out[1::4] = recon[1::4]
+        out[2::4] = recon[0::4]
+        out[3::4] = recon[3::4]
+    else:
+        out[0::4] = recon[2::3]
+        out[1::4] = recon[1::3]
+        out[2::4] = recon[0::3]
+        out[3::4] = b"\xff" * (w * h)
+    return w, h, bytes(out)
+
+
+def _load_image_gdiplus_bgra(path: Path) -> tuple[int, int, bytes] | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        gdip = ctypes.windll.gdiplus
+    except Exception:
+        return None
+
+    class _GdiplusStartupInput(ctypes.Structure):
+        _fields_ = [
+            ("GdiplusVersion", ctypes.c_uint32),
+            ("DebugEventCallback", ctypes.c_void_p),
+            ("SuppressBackgroundThread", ctypes.c_int),
+            ("SuppressExternalCodecs", ctypes.c_int),
+        ]
+
+    class _RectI(ctypes.Structure):
+        _fields_ = [
+            ("X", ctypes.c_int),
+            ("Y", ctypes.c_int),
+            ("Width", ctypes.c_int),
+            ("Height", ctypes.c_int),
+        ]
+
+    class _BitmapData(ctypes.Structure):
+        _fields_ = [
+            ("Width", ctypes.c_uint32),
+            ("Height", ctypes.c_uint32),
+            ("Stride", ctypes.c_int32),
+            ("PixelFormat", ctypes.c_int32),
+            ("Scan0", ctypes.c_void_p),
+            ("Reserved", ctypes.c_void_p),
+        ]
+
+    token = ctypes.c_void_p()
+    startup = _GdiplusStartupInput(1, None, 0, 0)
+    if gdip.GdiplusStartup(ctypes.byref(token), ctypes.byref(startup), None) != 0:
+        return None
+    bitmap = ctypes.c_void_p()
+    try:
+        if gdip.GdipCreateBitmapFromFile(str(path), ctypes.byref(bitmap)) != 0 or not bitmap.value:
+            return None
+        iw = ctypes.c_uint32(0)
+        ih = ctypes.c_uint32(0)
+        gdip.GdipGetImageWidth(bitmap, ctypes.byref(iw))
+        gdip.GdipGetImageHeight(bitmap, ctypes.byref(ih))
+        w, h = int(iw.value), int(ih.value)
+        if w < 1 or h < 1 or w > 4096 or h > 4096:
+            return None
+        bdata = _BitmapData()
+        rect = _RectI(0, 0, w, h)
+        # ImageLockModeRead = 1, PixelFormat32bppARGB = 0x26200A
+        if gdip.GdipBitmapLockBits(bitmap, ctypes.byref(rect), 1, 0x26200A, ctypes.byref(bdata)) != 0:
+            return None
+        try:
+            stride = int(bdata.Stride)
+            row_bytes = w * 4
+            if stride == row_bytes:
+                raw = ctypes.string_at(bdata.Scan0, row_bytes * h)
+            else:
+                buf = bytearray(row_bytes * h)
+                base_addr = int(bdata.Scan0)
+                for y in range(h):
+                    row = ctypes.string_at(base_addr + y * stride, row_bytes)
+                    buf[y * row_bytes : (y + 1) * row_bytes] = row
+                raw = bytes(buf)
+            return w, h, raw
+        finally:
+            gdip.GdipBitmapUnlockBits(bitmap, ctypes.byref(bdata))
+    except Exception:
+        return None
+    finally:
+        if bitmap.value:
+            gdip.GdipDisposeImage(bitmap)
+        gdip.GdiplusShutdown(token)
+
+
+def load_image_file_bgra(path: Path | str) -> tuple[int, int, bytes] | None:
+    """Loads an image file into straight BGRA bytes (GDI+ fast path + pure-Python PNG fallback)."""
+    p = Path(path)
+    if not p.is_file():
+        return None
+    gdi_res = _load_image_gdiplus_bgra(p)
+    if gdi_res is not None:
+        return gdi_res
+    try:
+        return decode_png_to_bgra(p.read_bytes())
+    except Exception:
+        return None
+
+
+def render_photo_mask_bgra(
+    w: int,
+    h: int,
+    src_w: int,
+    src_h: int,
+    src_bgra: bytes,
+    *,
+    alpha: int = 180,
+    darkness: float = 0.5,
+    border_rgb: tuple[int, int, int] = (56, 189, 248),
+    label: str = "",
+) -> bytes:
+    """Renders an aspect-fill cropped photo mask in premultiplied BGRA with up to 10x darkening."""
+    w = max(20, int(w))
+    h = max(18, int(h))
+    if src_w < 1 or src_h < 1 or len(src_bgra) < src_w * src_h * 4:
+        return make_frosted_glass_mask_bgra(w, h, alpha=alpha, border_rgb=border_rgb, label=label, darkness=darkness)
+
+    a = max(25, min(255, int(alpha)))
+    d = max(0.0, min(1.0, float(darkness)))
+    lum = max(0.10, 1.0 - 0.90 * d)
+
+    scale = max(w / float(src_w), h / float(src_h))
+    crop_w = min(float(src_w), w / scale)
+    crop_h = min(float(src_h), h / scale)
+    x0 = (src_w - crop_w) * 0.5
+    y0 = (src_h - crop_h) * 0.5
+    xs = [min(src_w - 1, max(0, int(x0 + (dx + 0.5) / scale))) * 4 for dx in range(w)]
+
+    buf = bytearray(w * h * 4)
+    src_mv = memoryview(src_bgra)
+    src_row_bytes = src_w * 4
+    dst_row_bytes = w * 4
+    for dy in range(h):
+        sy = min(src_h - 1, max(0, int(y0 + (dy + 0.5) / scale)))
+        row_src_off = sy * src_row_bytes
+        row_dst_off = dy * dst_row_bytes
+        for dx, sx_off in enumerate(xs):
+            so = row_src_off + sx_off
+            do = row_dst_off + dx * 4
+            buf[do : do + 4] = src_mv[so : so + 4]
+
+    scale_f = (a / 255.0) * lum
+    lut = bytes(min(255, int(round(v * scale_f))) for v in range(256))
+    buf[0::4] = bytes(buf[0::4]).translate(lut)
+    buf[1::4] = bytes(buf[1::4]).translate(lut)
+    buf[2::4] = bytes(buf[2::4]).translate(lut)
+    buf[3::4] = bytes([a]) * (w * h)
+
+    # 1px darkened border
+    br = int(round(border_rgb[0] * lum))
+    bg = int(round(border_rgb[1] * lum))
+    bb = int(round(border_rgb[2] * lum))
+    ba = max(a, min(255, int(round(220 * max(0.25, lum)))))
+    b_px = bytes(((bb * ba) // 255, (bg * ba) // 255, (br * ba) // 255, ba))
+    buf[0 : w * 4] = b_px * w
+    buf[(h - 1) * w * 4 : h * w * 4] = b_px * w
+    for y in range(1, h - 1):
+        ro = y * w * 4
+        buf[ro : ro + 4] = b_px
+        buf[ro + (w - 1) * 4 : ro + w * 4] = b_px
+
+    _composite_mask_label(buf, w, h, label, lum=lum, dark_pill=True)
     return bytes(buf)
 
 

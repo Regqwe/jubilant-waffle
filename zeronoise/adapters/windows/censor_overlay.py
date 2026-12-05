@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import hashlib
+from pathlib import Path
 import threading
 import time
 from typing import Any
@@ -38,9 +39,11 @@ from zeronoise.adapters.windows.win32_common import (
     get_foreground_window_info,
     get_window_rect,
     is_window_visible_and_not_minimized,
+    load_image_file_bgra,
     make_frosted_glass_mask_bgra,
     parse_hex_rgb,
     register_window_class,
+    render_photo_mask_bgra,
     set_exclude_from_capture,
     update_layered_window_bgra,
 )
@@ -63,6 +66,11 @@ class LightCensorOverlayRenderer:
         self._censorship_mode: str = "strict_hide"
         self._filter_mode: str = "focus"
         self._mask_opacity: float = 0.42
+        self._mask_darkness: float = 0.75
+        self._mask_image_enabled: bool = False
+        self._mask_image_rev: int = 0
+        self._photo_cache: tuple[str, int, int, int, int, bytes] | None = None
+        self._paint_cache: dict[tuple[Any, ...], bytes] = {}
         self._blocked_keywords: list[str] = []
         self._blocked_categories: list[str] = []
         self._custom_prompt: str = ""
@@ -82,14 +90,40 @@ class LightCensorOverlayRenderer:
             base_op = float(obj["explicit_opacity"])
         else:
             base_op = float(self._mask_opacity)
-        base_op = max(0.15, min(0.95, base_op))
+        base_op = max(0.15, min(1.0, base_op))
         if self._censorship_mode == "soft_blur":
-            scaled = max(0.12, min(0.75, base_op * 0.65))
+            scaled = max(0.12, min(0.85, base_op * 0.65))
         elif self._censorship_mode == "focus_full":
-            scaled = max(0.22, min(0.92, base_op * 1.20))
+            scaled = max(0.22, min(1.0, base_op * 1.20))
         else:
             scaled = base_op
         return int(round(scaled * 255.0))
+
+    def _get_mask_photo(self) -> tuple[int, int, bytes, str] | None:
+        if self._client is None:
+            return None
+        path = Path(self._client.cfg_mgr.data_dir) / "mask_frame.png"
+        try:
+            st = path.stat()
+        except OSError:
+            self._photo_cache = None
+            return None
+        key_prefix = (str(path), int(st.st_mtime_ns), int(st.st_size))
+        if (
+            self._photo_cache is not None
+            and self._photo_cache[0] == key_prefix[0]
+            and self._photo_cache[1] == key_prefix[1]
+            and self._photo_cache[2] == key_prefix[2]
+        ):
+            _, _, _, pw, ph, pbgra = self._photo_cache
+            return pw, ph, pbgra, f"{key_prefix[1]}_{key_prefix[2]}"
+        loaded = load_image_file_bgra(path)
+        if loaded is None:
+            self._photo_cache = None
+            return None
+        pw, ph, pbgra = loaded
+        self._photo_cache = (key_prefix[0], key_prefix[1], key_prefix[2], pw, ph, pbgra)
+        return pw, ph, pbgra, f"{key_prefix[1]}_{key_prefix[2]}"
 
     def _create_mask_hwnd(self, obj: dict[str, Any]) -> int:
         assert USER32 is not None
@@ -122,17 +156,43 @@ class LightCensorOverlayRenderer:
     def _paint_mask(self, hwnd: int, obj: dict[str, Any]) -> None:
         x, y, w, h = int(obj["x"]), int(obj["y"]), max(24, int(obj["w"])), max(18, int(obj["h"]))
         alpha = self._effective_alpha(obj)
+        darkness = float(self._mask_darkness)
+        use_photo = bool(self._mask_image_enabled)
         fill_rgb = parse_hex_rgb(str(obj.get("color", "#0f172a")), (14, 26, 48))
         accent_rgb = parse_hex_rgb(str(obj.get("accent", "#38bdf8")), (56, 189, 248))
         lbl = str(obj.get("badge_label") or "")
-        bgra = make_frosted_glass_mask_bgra(
-            w,
-            h,
-            fill_rgb=fill_rgb,
-            alpha=alpha,
-            border_rgb=accent_rgb,
-            label=lbl,
-        )
+
+        photo = self._get_mask_photo() if use_photo else None
+        photo_sig = photo[3] if photo is not None else ""
+        cache_key = (w, h, alpha, round(darkness, 2), lbl, fill_rgb, accent_rgb, bool(photo is not None), photo_sig)
+        bgra = self._paint_cache.get(cache_key)
+        if bgra is None:
+            if len(self._paint_cache) >= 64:
+                self._paint_cache.clear()
+            if photo is not None:
+                pw, ph, pbgra, _ = photo
+                bgra = render_photo_mask_bgra(
+                    w,
+                    h,
+                    pw,
+                    ph,
+                    pbgra,
+                    alpha=alpha,
+                    darkness=darkness,
+                    border_rgb=accent_rgb,
+                    label=lbl,
+                )
+            else:
+                bgra = make_frosted_glass_mask_bgra(
+                    w,
+                    h,
+                    fill_rgb=fill_rgb,
+                    alpha=alpha,
+                    border_rgb=accent_rgb,
+                    label=lbl,
+                    darkness=darkness,
+                )
+            self._paint_cache[cache_key] = bgra
         update_layered_window_bgra(hwnd, x, y, w, h, bgra)
 
     @staticmethod
@@ -428,7 +488,12 @@ class LightCensorOverlayRenderer:
                     self._custom_prompt = str(pol.get("custom_prompt") or "")
                 win = payload.get("windows") if isinstance(payload.get("windows"), dict) else {}
                 if win.get("mask_opacity") is not None:
-                    self._mask_opacity = max(0.15, min(0.95, float(win["mask_opacity"])))
+                    self._mask_opacity = max(0.15, min(1.0, float(win["mask_opacity"])))
+                if win.get("mask_darkness") is not None:
+                    self._mask_darkness = max(0.0, min(1.0, float(win["mask_darkness"])))
+                if "mask_image_enabled" in win:
+                    self._mask_image_enabled = bool(win["mask_image_enabled"])
+                self._paint_cache.clear()
                 if isinstance(payload.get("window_region_rules"), list):
                     self._region_rules = list(payload["window_region_rules"])
                 self._scan_wake.set()
@@ -451,7 +516,15 @@ class LightCensorOverlayRenderer:
             elif etype == "config.updated" and payload.get("section") == "windows":
                 cfg = payload.get("config") if isinstance(payload.get("config"), dict) else {}
                 if cfg.get("mask_opacity") is not None:
-                    self._mask_opacity = max(0.15, min(0.95, float(cfg["mask_opacity"])))
+                    self._mask_opacity = max(0.15, min(1.0, float(cfg["mask_opacity"])))
+                if cfg.get("mask_darkness") is not None:
+                    self._mask_darkness = max(0.0, min(1.0, float(cfg["mask_darkness"])))
+                if "mask_image_enabled" in cfg:
+                    self._mask_image_enabled = bool(cfg["mask_image_enabled"])
+                if cfg.get("mask_image_rev") is not None:
+                    self._mask_image_rev = int(cfg["mask_image_rev"])
+                    self._photo_cache = None
+                self._paint_cache.clear()
             elif etype in {"rules.updated", "proposals.updated"}:
                 if isinstance(payload.get("window_region_rules"), list):
                     self._region_rules = list(payload["window_region_rules"])

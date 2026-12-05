@@ -142,6 +142,7 @@ def render_glass_border_strip_bgra(
     filter_mode: str,
     agent_mode: str,
     local_only: bool = False,
+    darkness: float = 0.75,
 ) -> bytes:
     """Renders a fast multi-layer Liquid Glass perimeter strip (0% CPU static cache)."""
     w = max(1, int(w))
@@ -156,9 +157,11 @@ def render_glass_border_strip_bgra(
     else:
         base_rgb = _THEME_ACCENTS.get(filter_mode, _THEME_ACCENTS["focus"])
 
+    lum = max(0.10, 1.0 - 0.90 * max(0.0, min(1.0, float(darkness))))
     is_newyear = theme == "newyear_glass"
-    spec_rgb = (242.0, 250.0, 255.0)
-    gold_rgb = (252.0, 211.0, 77.0)
+    spec_rgb = (242.0 * lum, 250.0 * lum, 255.0 * lum)
+    gold_rgb = (252.0 * lum, 211.0 * lum, 77.0 * lum)
+    dim_base = (base_rgb[0] * lum, base_rgb[1] * lum, base_rgb[2] * lum)
 
     if edge in {"top", "bottom"}:
         rows: list[bytes] = []
@@ -170,9 +173,9 @@ def render_glass_border_strip_bgra(
             else:
                 alpha = (1.0 - ratio * 0.78) * (0.68 if is_newyear else 0.52)
                 mix = 0.35 if is_newyear else 0.15
-                r = base_rgb[0] * (1.0 - mix) + spec_rgb[0] * mix
-                g = base_rgb[1] * (1.0 - mix) + spec_rgb[1] * mix
-                b = base_rgb[2] * (1.0 - mix) + spec_rgb[2] * mix
+                r = dim_base[0] * (1.0 - mix) + spec_rgb[0] * mix
+                g = dim_base[1] * (1.0 - mix) + spec_rgb[1] * mix
+                b = dim_base[2] * (1.0 - mix) + spec_rgb[2] * mix
                 px = _pack_pm(r, g, b, alpha)
             row_bytes = bytearray(px * w)
             if is_newyear and w > 48:
@@ -194,9 +197,9 @@ def render_glass_border_strip_bgra(
         else:
             alpha = (1.0 - ratio * 0.78) * (0.68 if is_newyear else 0.52)
             mix = 0.35 if is_newyear else 0.15
-            r = base_rgb[0] * (1.0 - mix) + spec_rgb[0] * mix
-            g = base_rgb[1] * (1.0 - mix) + spec_rgb[1] * mix
-            b = base_rgb[2] * (1.0 - mix) + spec_rgb[2] * mix
+            r = dim_base[0] * (1.0 - mix) + spec_rgb[0] * mix
+            g = dim_base[1] * (1.0 - mix) + spec_rgb[1] * mix
+            b = dim_base[2] * (1.0 - mix) + spec_rgb[2] * mix
             col_pixels.append(_pack_pm(r, g, b, alpha))
     single_row = b"".join(col_pixels)
     return single_row * h

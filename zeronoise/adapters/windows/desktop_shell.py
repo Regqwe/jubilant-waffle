@@ -89,7 +89,7 @@ class DesktopShellRunner:
         self.client = CoreWorkerClient(
             worker_id="shell_heavy",
             role="shell",
-            topics=["policy", "agent", "shell", "budget", "audit", "decisions"],
+            topics=["policy", "agent", "shell", "budget", "audit", "decisions", "config"],
             env=env,
         )
         self._lock = threading.RLock()
@@ -107,6 +107,7 @@ class DesktopShellRunner:
         self._pet_collapsed = False
         self._local_only = False
         self._alert_count = 0
+        self._frame_darkness = 0.75
 
         self._hovered = False
         self._dragging = False
@@ -191,6 +192,7 @@ class DesktopShellRunner:
             a_mode = self._agent_mode
             theme = self._shell_theme
             local_only = self._local_only
+            darkness = self._frame_darkness
 
         if not visible:
             for hwnd in self._border_hwnds:
@@ -208,7 +210,7 @@ class DesktopShellRunner:
             ("right", right - t, top, t, h),
         )
         for hwnd, (edge, rx, ry, rw, rh) in zip(self._border_hwnds, specs):
-            cache_key = (edge, rw, rh, theme, f_mode, a_mode, local_only)
+            cache_key = (edge, rw, rh, theme, f_mode, a_mode, local_only, round(darkness, 2))
             bgra = self._border_cache.get(cache_key)
             if bgra is None:
                 if len(self._border_cache) > 16:
@@ -221,6 +223,7 @@ class DesktopShellRunner:
                     filter_mode=f_mode,
                     agent_mode=a_mode,
                     local_only=local_only,
+                    darkness=darkness,
                 )
                 self._border_cache[cache_key] = bgra
             update_layered_window_bgra(hwnd, rx, ry, rw, rh, bgra)
@@ -444,8 +447,16 @@ class DesktopShellRunner:
                 self._pet_dock_y_ratio = float(ag.get("pet_dock_y_ratio", self._pet_dock_y_ratio))
                 self._pet_collapsed = bool(ag.get("pet_collapsed", self._pet_collapsed))
                 self._local_only = bool(bud.get("local_only_active", self._local_only))
+                win = payload.get("windows") if isinstance(payload.get("windows"), dict) else {}
+                if win.get("mask_darkness") is not None:
+                    self._frame_darkness = max(0.0, min(1.0, float(win["mask_darkness"])))
                 self._border_dirty.set()
                 self._pet_dirty.set()
+            elif etype == "config.updated" and payload.get("section") == "windows":
+                cfg = payload.get("config") if isinstance(payload.get("config"), dict) else {}
+                if cfg.get("mask_darkness") is not None:
+                    self._frame_darkness = max(0.0, min(1.0, float(cfg["mask_darkness"])))
+                self._border_dirty.set()
             elif etype == "policy.updated":
                 self._filter_mode = str(payload.get("mode", self._filter_mode))
                 self._border_dirty.set()

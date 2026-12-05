@@ -436,3 +436,20 @@ textarea { resize: vertical; min-height: 68px; }
   border-color: rgba(251, 113, 133, 0.50);
   color: #fecdd3;
 }
+
+.photo-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.mask-photo-thumb {
+  width: 44px;
+  height: 28px;
+  object-fit: cover;
+  border-radius: 5px;
+  border: 1px solid rgba(56, 189, 248, 0.40);
+  background: #07111f;
+  flex-shrink: 0;
+}

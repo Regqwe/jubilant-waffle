@@ -93,11 +93,11 @@ class DecisionPipeline:
                 base_op = float(self.config_control.get_windows().mask_opacity)
             except Exception:
                 base_op = 0.42
-        base_op = max(0.15, min(0.95, base_op))
+        base_op = max(0.15, min(1.0, base_op))
         if censorship_mode == "soft_blur":
-            opacity = max(0.12, min(0.75, base_op * 0.65))
+            opacity = max(0.12, min(0.85, base_op * 0.65))
         elif censorship_mode == "focus_full":
-            opacity = max(0.22, min(0.92, base_op * 1.20))
+            opacity = max(0.22, min(1.0, base_op * 1.20))
         else:
             opacity = base_op
 
