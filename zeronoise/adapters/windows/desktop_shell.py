@@ -55,11 +55,24 @@ from zeronoise.adapters.windows.win32_common import (
     focus_window,
     get_work_area,
     minimize_window,
+    position_and_focus_window,
     register_window_class,
     set_exclude_from_capture,
     update_layered_window_bgra,
 )
 from zeronoise.config import EnvOverrides
+
+
+def compute_centered_deck_rect(work_area: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """Computes centered (x, y, w, h) inside the Windows work area for the ZeroNoise Deck."""
+    left, top, right, bottom = work_area
+    avail_w = max(320, int(right) - int(left))
+    avail_h = max(320, int(bottom) - int(top))
+    deck_w = min(940, max(640, avail_w - 120))
+    deck_h = min(780, max(540, avail_h - 64))
+    win_x = int(left) + max(0, (avail_w - deck_w) // 2)
+    win_y = int(top) + max(0, (avail_h - deck_h) // 2)
+    return win_x, win_y, deck_w, deck_h
 
 
 _EDGE_CANDIDATES = (
@@ -352,9 +365,10 @@ class DesktopShellRunner:
             pass
 
     def _open_drawer_window(self) -> None:
+        win_x, win_y, deck_w, deck_h = compute_centered_deck_rect(get_work_area())
         existing_hwnd = self._find_deck_hwnd()
         if existing_hwnd:
-            focus_window(existing_hwnd)
+            position_and_focus_window(existing_hwnd, win_x, win_y, deck_w, deck_h, resize=False)
             return
         now = time.monotonic()
         if (now - self._last_launch_ts) < 2.5:
@@ -362,11 +376,6 @@ class DesktopShellRunner:
         edge = find_edge_executable()
         if not edge:
             return
-        left, top, right, bottom = get_work_area()
-        deck_w = min(920, max(620, (right - left) - 120))
-        deck_h = min(760, max(540, (bottom - top) - 48))
-        win_x = max(left + 12, right - deck_w - 108)
-        win_y = max(top + 12, bottom - deck_h - 16)
 
         profile_dir = self.client.cfg_mgr.data_dir / "shell_edge_profile"
         profile_dir.mkdir(parents=True, exist_ok=True)
@@ -389,6 +398,18 @@ class DesktopShellRunner:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+
+        def _center_after_launch() -> None:
+            for _ in range(20):
+                if self._stop.is_set():
+                    return
+                time.sleep(0.15)
+                hwnd = self._find_deck_hwnd()
+                if hwnd:
+                    position_and_focus_window(hwnd, win_x, win_y, deck_w, deck_h, resize=True)
+                    return
+
+        threading.Thread(target=_center_after_launch, name="ZeroNoiseDeckCenter", daemon=True).start()
 
     def _close_drawer_window(self, *, graceful_close: bool = False) -> None:
         hwnd = self._find_deck_hwnd()

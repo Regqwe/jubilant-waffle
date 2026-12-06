@@ -579,6 +579,8 @@ class FalsePositiveCandidate:
     ai_fp_probability: float | None = None
     ai_confidence: float | None = None
     ai_fix: str = ""
+    occurrences: int = 1
+    similar_event_ids: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -606,6 +608,8 @@ class FalsePositiveCandidate:
             if self.ai_confidence is not None
             else None,
             "ai_fix": self.ai_fix,
+            "occurrences": int(self.occurrences),
+            "similar_event_ids": [int(x) for x in self.similar_event_ids],
         }
 
 

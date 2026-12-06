@@ -267,6 +267,7 @@ class FalsePositiveResolveDTO(BaseModel):
     event_id: int
     resolution: Literal["whitelist_domain", "disable_rule", "confirm_block"]
     rule_id: int | None = None
+    extra_event_ids: list[int] = Field(default_factory=list)
 
 
 class HygieneActionDTO(BaseModel):

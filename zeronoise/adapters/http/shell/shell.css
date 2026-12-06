@@ -207,7 +207,7 @@ html, body {
 }
 .scope-pill.messages { background: rgba(52, 211, 153, 0.18); color: #6ee7b7; }
 .scope-pill.region { background: rgba(252, 211, 77, 0.20); color: var(--gold); }
-.rule-text-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.rule-text-col { flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .rule-raw summary { cursor: pointer; font-size: 10px; color: var(--muted); }
 .rule-raw code { font-family: Consolas, monospace; font-size: 10px; word-break: break-all; color: #cbd5e1; }
 .sample-scope-btn { margin-top: 3px; align-self: flex-start; }
@@ -222,12 +222,16 @@ button {
   color: var(--text);
   border: 1px solid var(--glass-border);
   border-radius: 8px;
-  padding: 5px 10px;
+  padding: 6px 11px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  user-select: none;
+  transition: transform 0.06s ease, background 0.08s ease, border-color 0.08s ease, opacity 0.08s ease;
 }
 button:hover { border-color: var(--accent); }
+button:active:not(:disabled) { transform: scale(0.96); }
+button:disabled, button.is-busy { opacity: 0.62; pointer-events: none; }
 button.primary { background: var(--accent); color: #061322; border-color: var(--accent); }
 button.danger { border-color: var(--danger); color: var(--danger); }
 button.active, .seg-btn.active, .tab-btn.active, .chip.active {
@@ -246,7 +250,7 @@ button.ok-active {
   color: #a7f3d0;
 }
 
-.btn-sm { padding: 4px 8px; font-size: 11px; border-radius: 6px; }
+.btn-sm { padding: 5px 10px; font-size: 11px; border-radius: 7px; min-height: 26px; }
 .btn-row { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
 
 input, select, textarea {
@@ -303,16 +307,44 @@ textarea { resize: vertical; min-height: 68px; }
 .list-item {
   display: flex;
   justify-content: space-between;
-  align-items: center;
-  gap: 6px;
+  align-items: flex-start;
+  gap: 8px;
   background: var(--surface);
   border: 1px solid rgba(148, 163, 184, 0.20);
   border-radius: 7px;
-  padding: 6px 8px;
+  padding: 7px 9px;
   font-size: 11px;
 }
-.list-main { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.list-actions { display: flex; gap: 4px; flex-shrink: 0; }
+.list-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.38;
+}
+.list-actions {
+  display: flex;
+  gap: 5px;
+  flex-shrink: 0;
+  align-items: center;
+  align-self: center;
+}
+.dup-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  margin-left: 5px;
+  background: rgba(56, 189, 248, 0.22);
+  color: #7dd3fc;
+}
+.blocked-meta {
+  color: var(--muted);
+  font-size: 10.5px;
+  margin-top: 2px;
+}
+#blockedRecentPanel { margin-top: 6px; }
 
 .logs-card { flex: 1; min-height: 220px; }
 .logs-console {

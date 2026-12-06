@@ -129,8 +129,24 @@
 
           <div class="sub-card">
             <div class="row-between">
+              <div class="btn-row">
+                <strong>Сейчас заблокировано</strong>
+                <span class="badge" id="blockedRecentBadge">0</span>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="btnToggleBlockedList" class="btn-sm primary">Показать список</button>
+                <button type="button" id="btnRefreshBlockedList" class="btn-sm hidden">Обновить</button>
+              </div>
+            </div>
+            <div id="blockedRecentPanel" class="hidden">
+              <div id="blockedRecentList" class="scroll-list"></div>
+            </div>
+          </div>
+
+          <div class="sub-card">
+            <div class="row-between">
               <div>
-                <strong>Что сейчас блокируется</strong>
+                <strong>Правила блокировки</strong>
                 <span class="badge" id="rulesCountBadge">0</span>
               </div>
               <button type="button" id="btnClearAllRules" class="btn-sm danger">Очистить все</button>

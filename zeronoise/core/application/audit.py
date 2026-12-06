@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 
 from zeronoise.core.application.memory import FeedbackService
 from zeronoise.core.application.windows_services import EffectivePolicyStore
-from zeronoise.core.domain.audit import score_false_positive_risk
+from zeronoise.core.domain.audit import deduplicate_similar_items, score_false_positive_risk
 from zeronoise.core.domain.models import FalsePositiveCandidate, HubEvent, normalize_domain
 from zeronoise.core.ports import (
     BudgetGuardPort,
@@ -108,6 +108,45 @@ class FalsePositiveAuditService:
             )
 
         flagged.sort(key=lambda c: (c.fp_risk_score, -c.confidence, c.ts), reverse=True)
+        raw_flagged_count = len(flagged)
+
+        clusters = deduplicate_similar_items(
+            flagged,
+            key_fn=lambda c: c.app_or_domain or c.source,
+            text_fn=lambda c: c.title or c.reason or c.url,
+            id_fn=lambda c: c.event_id,
+            threshold=0.78,
+        )
+        deduped: list[FalsePositiveCandidate] = []
+        for cl in clusters:
+            rep = cl["item"]
+            deduped.append(
+                FalsePositiveCandidate(
+                    event_id=rep.event_id,
+                    ts=rep.ts,
+                    source=rep.source,
+                    app_or_domain=rep.app_or_domain,
+                    url=rep.url,
+                    title=rep.title,
+                    action=rep.action,
+                    category=rep.category,
+                    reason=rep.reason,
+                    engine_layer=rep.engine_layer,
+                    noise_score=rep.noise_score,
+                    confidence=rep.confidence,
+                    fp_risk_score=rep.fp_risk_score,
+                    signals=rep.signals,
+                    suggested_action=rep.suggested_action,
+                    matched_rule_id=rep.matched_rule_id,
+                    audit_status=rep.audit_status,
+                    ai_fp_probability=rep.ai_fp_probability,
+                    ai_confidence=rep.ai_confidence,
+                    ai_fix=rep.ai_fix,
+                    occurrences=int(cl["occurrences"]),
+                    similar_event_ids=list(cl["similar_ids"]),
+                )
+            )
+        flagged = deduped
 
         ai_used = False
         profile = policy.active_profile()
@@ -161,6 +200,8 @@ class FalsePositiveAuditService:
                                 ai_fp_probability=ai_p,
                                 ai_confidence=ai_c,
                                 ai_fix=ai_fix,
+                                occurrences=c.occurrences,
+                                similar_event_ids=c.similar_event_ids,
                             )
                         )
                     else:
@@ -171,6 +212,7 @@ class FalsePositiveAuditService:
         result = {
             "scanned_blocks": len(blocks),
             "suspicious_count": len(flagged),
+            "raw_flagged_count": raw_flagged_count,
             "ai_used": ai_used,
             "candidates": [c.to_dict() for c in flagged],
         }
@@ -191,6 +233,7 @@ class FalsePositiveAuditService:
         event_id: int,
         resolution: ResolutionType,
         rule_id: int | None = None,
+        extra_event_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         ev = await asyncio.to_thread(self.event_log.get_event, int(event_id))
         if ev is None:
@@ -199,6 +242,15 @@ class FalsePositiveAuditService:
         dom = normalize_domain(str(ev.get("app_or_domain") or ""))
         if not dom and ev.get("url"):
             dom = normalize_domain(urlparse(str(ev["url"])).hostname or "")
+
+        target_ids: set[int] = {int(event_id)}
+        for raw_eid in extra_event_ids or []:
+            try:
+                eid_int = int(raw_eid)
+                if eid_int > 0:
+                    target_ids.add(eid_int)
+            except (TypeError, ValueError):
+                continue
 
         details: dict[str, Any] = {"event_id": int(event_id), "resolution": resolution}
         cache_cleared = 0
@@ -222,7 +274,8 @@ class FalsePositiveAuditService:
                     domain=dom,
                     desired_action="ALLOW",
                 )
-            await asyncio.to_thread(self.event_log.set_audit_status, int(event_id), "confirmed_fp")
+            for eid in sorted(target_ids):
+                await asyncio.to_thread(self.event_log.set_audit_status, eid, "confirmed_fp")
             details["rule"] = rule.to_dict()
             details["audit_status"] = "confirmed_fp"
 
@@ -250,7 +303,8 @@ class FalsePositiveAuditService:
                     domain=dom,
                     desired_action="ALLOW",
                 )
-            await asyncio.to_thread(self.event_log.set_audit_status, int(event_id), "confirmed_fp")
+            for eid in sorted(target_ids):
+                await asyncio.to_thread(self.event_log.set_audit_status, eid, "confirmed_fp")
             details["disabled_rule_id"] = int(target_rule_id)
             details["audit_status"] = "confirmed_fp"
 
@@ -262,11 +316,13 @@ class FalsePositiveAuditService:
                     domain=dom,
                     desired_action="BLOCK",
                 )
-            await asyncio.to_thread(self.event_log.set_audit_status, int(event_id), "confirmed_tp")
+            for eid in sorted(target_ids):
+                await asyncio.to_thread(self.event_log.set_audit_status, eid, "confirmed_tp")
             details["audit_status"] = "confirmed_tp"
         else:
             raise ValueError(f"Unsupported resolution: {resolution!r}")
 
+        details["resolved_event_ids"] = sorted(target_ids)
         details["cache_cleared"] = cache_cleared
         if self.data_hub is not None:
             self.data_hub.publish(

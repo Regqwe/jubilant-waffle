@@ -38,6 +38,7 @@ _INTERNET_OPTION_REFRESH = 37
 _vpn_cache_lock = threading.Lock()
 _vpn_cache_ts: float = 0.0
 _vpn_cache_items: list[dict[str, str]] = []
+_vpn_refreshing: bool = False
 
 
 def parse_existing_upstream_proxy(
@@ -98,15 +99,8 @@ def _hidden_run_kwargs() -> dict[str, Any]:
     return {"creationflags": flags, "startupinfo": si}
 
 
-def detect_active_vpn_adapters(*, force: bool = False) -> list[dict[str, str]]:
-    """Detects active Windows VPN/TUN adapters (30s cache, hidden PowerShell, fail-open)."""
+def _refresh_vpn_adapters_sync() -> list[dict[str, str]]:
     global _vpn_cache_ts, _vpn_cache_items
-    if sys.platform != "win32":
-        return []
-    now = time.monotonic()
-    with _vpn_cache_lock:
-        if not force and _vpn_cache_ts > 0.0 and (now - _vpn_cache_ts) < 30.0:
-            return [dict(x) for x in _vpn_cache_items]
     cmd = [
         "powershell",
         "-NoProfile",
@@ -138,10 +132,39 @@ def detect_active_vpn_adapters(*, force: bool = False) -> list[dict[str, str]]:
                     found.append({"name": name, "description": desc})
     except Exception:
         found = []
+    now = time.monotonic()
     with _vpn_cache_lock:
         _vpn_cache_ts = now
         _vpn_cache_items = [dict(x) for x in found]
     return found
+
+
+def detect_active_vpn_adapters(*, force: bool = False, allow_blocking: bool = True) -> list[dict[str, str]]:
+    """Detects active Windows VPN/TUN adapters (30s cache, hidden PowerShell, non-blocking option for UI)."""
+    global _vpn_refreshing
+    if sys.platform != "win32":
+        return []
+    now = time.monotonic()
+    with _vpn_cache_lock:
+        fresh = _vpn_cache_ts > 0.0 and (now - _vpn_cache_ts) < 30.0
+        cached = [dict(x) for x in _vpn_cache_items]
+        if not force and fresh:
+            return cached
+        if not allow_blocking:
+            if not _vpn_refreshing:
+                _vpn_refreshing = True
+
+                def _bg() -> None:
+                    global _vpn_refreshing
+                    try:
+                        _refresh_vpn_adapters_sync()
+                    finally:
+                        with _vpn_cache_lock:
+                            _vpn_refreshing = False
+
+                threading.Thread(target=_bg, name="ZeroNoiseVpnProbe", daemon=True).start()
+            return cached
+    return _refresh_vpn_adapters_sync()
 
 
 class WindowsCaManager:

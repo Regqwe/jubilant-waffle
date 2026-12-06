@@ -1,10 +1,20 @@
-"""Pure domain heuristics for conservative token estimation and false-positive block scoring."""
+"""Pure domain heuristics for conservative token estimation, false-positive scoring, and similarity deduplication."""
 
 from __future__ import annotations
 
-from typing import Any
+import difflib
+import re
+from typing import Any, Callable, TypeVar
 
 from zeronoise.core.domain.models import RuleEntry, normalize_domain
+
+_T = TypeVar("_T")
+
+_BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_TRAILING_COUNTER_RE = re.compile(r"\s*[\(\[]\d{1,7}[\)\]]\s*$")
+_REPLY_PREFIX_RE = re.compile(r"\bin\s+reply\s+to\b[^:]{0,60}:?", re.IGNORECASE)
+_SPACE_RE = re.compile(r"\s+")
+_TOKEN_RE = re.compile(r"[a-zа-яё0-9]+", re.IGNORECASE)
 
 
 _WORK_OR_DEV_DOMAIN_HINTS = (
@@ -115,3 +125,93 @@ def score_false_positive_risk(
         suggested = "confirm_block"
 
     return score, signals, suggested, matched_rule_id
+
+
+def normalize_for_similarity(text: str) -> str:
+    """Normalizes titles/snippets for high-similarity deduplication (strips bidi, counters, reply noise)."""
+    s = _BIDI_RE.sub("", str(text or ""))
+    s = _TRAILING_COUNTER_RE.sub("", s.strip())
+    s = _REPLY_PREFIX_RE.sub(" ", s)
+    s = s.lower()
+    s = _SPACE_RE.sub(" ", s).strip()
+    return s
+
+
+def text_similarity_score(text_a: str, text_b: str) -> float:
+    """Returns similarity in [0.0, 1.0] combining containment, token Jaccard, and prefix SequenceMatcher."""
+    a = normalize_for_similarity(text_a)
+    b = normalize_for_similarity(text_b)
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    if len(short) >= 16 and short in long:
+        return 0.95
+
+    raw_ta = _TOKEN_RE.findall(a)
+    raw_tb = _TOKEN_RE.findall(b)
+    tok_a = {t for t in raw_ta if len(t) > 1} if len(raw_ta) >= 3 else set(raw_ta)
+    tok_b = {t for t in raw_tb if len(t) > 1} if len(raw_tb) >= 3 else set(raw_tb)
+    jaccard = 0.0
+    if tok_a and tok_b:
+        inter = len(tok_a & tok_b)
+        union = len(tok_a | tok_b)
+        if union > 0:
+            jaccard = inter / union
+
+    seq_ratio = difflib.SequenceMatcher(None, a[:180], b[:180]).ratio()
+    return max(jaccard, seq_ratio)
+
+
+def deduplicate_similar_items(
+    items: list[_T],
+    *,
+    key_fn: Callable[[_T], str],
+    text_fn: Callable[[_T], str],
+    id_fn: Callable[[_T], int] | None = None,
+    threshold: float = 0.78,
+) -> list[dict[str, Any]]:
+    """Clusters high-similarity items sharing the same normalized key while preserving input order."""
+    clusters_by_key: dict[str, list[dict[str, Any]]] = {}
+    ordered: list[dict[str, Any]] = []
+    thresh = max(0.5, min(1.0, float(threshold)))
+
+    for item in items:
+        key = (key_fn(item) or "").strip().lower()
+        norm_txt = normalize_for_similarity(text_fn(item))
+        item_id = int(id_fn(item)) if id_fn is not None else None
+
+        bucket = clusters_by_key.setdefault(key, [])
+        matched_cluster: dict[str, Any] | None = None
+        for cl in bucket:
+            if text_similarity_score(norm_txt, cl["norm_text"]) >= thresh:
+                matched_cluster = cl
+                break
+
+        if matched_cluster is not None:
+            matched_cluster["occurrences"] += 1
+            if item_id is not None and item_id not in matched_cluster["similar_ids"]:
+                matched_cluster["similar_ids"].append(item_id)
+            continue
+
+        new_cluster: dict[str, Any] = {
+            "item": item,
+            "occurrences": 1,
+            "similar_ids": [item_id] if item_id is not None else [],
+            "norm_text": norm_txt,
+        }
+        bucket.append(new_cluster)
+        ordered.append(new_cluster)
+
+    return [
+        {
+            "item": cl["item"],
+            "occurrences": int(cl["occurrences"]),
+            "similar_ids": list(cl["similar_ids"]),
+        }
+        for cl in ordered
+    ]

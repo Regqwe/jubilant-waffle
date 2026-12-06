@@ -373,3 +373,126 @@ def test_liquid_glass_renderer_and_csp_shell(tmp_env) -> None:
         mem.write_file("MEMORY.md", "Длинная строка памяти. " * 600)
         ctx = mem.build_system_context(max_tokens=2000)
         assert estimate_tokens_conservative(ctx) <= 2000
+
+
+def test_similarity_deduplication_and_fp_cluster_resolve(tmp_env) -> None:
+    from zeronoise.core.domain.audit import deduplicate_similar_items
+
+    sample_rows = [
+        {"id": 1, "app": "Telegram.exe", "title": "От репетитора к онлайн-школе | Илья Методайзер @ Артемий Петрович (6116)"},
+        {"id": 2, "app": "Telegram.exe", "title": "От репетитора к онлайн-школе | Илья Методайзер @ Артемий Петрович (6116)"},
+        {"id": 3, "app": "Telegram.exe", "title": "От репетитора к онлайн-школе | Илья Методайзер @ Артемий Петрович (6122)"},
+        {
+            "id": 4,
+            "app": "Telegram.exe",
+            "title": "Топор Live In reply to Топор Live: Вступило в силу прекращение огня в районе ЗАЭС, сообщил глава МАГАТЭ Гросси",
+        },
+        {
+            "id": 5,
+            "app": "Telegram.exe",
+            "title": "Топор Live: Вступило в силу прекращение огня в районе ЗАЭС, сообщил глава МАГАТЭ Гросси.",
+        },
+        {"id": 6, "app": "ozon.ru", "title": "0% до 140 дней Распродажа"},
+    ]
+    clusters = deduplicate_similar_items(
+        sample_rows,
+        key_fn=lambda r: r["app"],
+        text_fn=lambda r: r["title"],
+        id_fn=lambda r: r["id"],
+        threshold=0.78,
+    )
+    assert len(clusters) == 3
+    assert clusters[0]["occurrences"] == 3
+    assert clusters[0]["similar_ids"] == [1, 2, 3]
+    assert clusters[1]["occurrences"] == 2
+    assert clusters[1]["similar_ids"] == [4, 5]
+    assert clusters[2]["occurrences"] == 1
+
+    app = create_app(env=tmp_env, secret_backend=InMemorySecretBackend())
+    headers = {"X-ZeroNoise-Token": tmp_env.api_token}
+    with TestClient(app) as client:
+        repo = app.state.container.event_repo
+        for cnt in ("6116", "6116", "6118", "6122"):
+            repo.log(
+                source="uia",
+                app_or_domain="Telegram.exe",
+                url="",
+                title=f"От репетитора к онлайн-школе | Илья Методайзер @ Артемий Петрович ({cnt})",
+                verdict="BLOCK",
+                action="SOFT_BLUR",
+                noise_score=0.60,
+                confidence=0.65,
+                category="реклама",
+                reason="триггер: школа",
+                engine_layer="fast_rules",
+                cache_hit=False,
+            )
+        repo.log(
+            source="dom",
+            app_or_domain="ozon.ru",
+            url="https://ozon.ru",
+            title="0% до 140 дней Распродажа",
+            verdict="BLOCK",
+            action="HIDE_CARD",
+            noise_score=0.62,
+            confidence=0.72,
+            category="реклама",
+            reason="баннер",
+            engine_layer="fast_rules",
+            cache_hit=False,
+        )
+
+        # Recent blocked endpoint deduplicates the 4 Telegram events into 1 cluster
+        recent_res = client.get("/api/blocked/recent?limit=20&dedup=true", headers=headers)
+        assert recent_res.status_code == 200
+        recent_data = recent_res.json()
+        assert recent_data["total_raw"] == 5
+        assert recent_data["unique_count"] == 2
+        tg_item = next(x for x in recent_data["items"] if x["app_or_domain"] == "Telegram.exe")
+        assert tg_item["occurrences"] == 4
+        assert len(tg_item["similar_event_ids"]) == 4
+
+        # FP audit deduplicates and cluster-resolve clears all 4 events in 1 click
+        fp_data = client.get("/api/audit/false-positives", headers=headers).json()
+        tg_cands = [c for c in fp_data["candidates"] if c["app_or_domain"] == "Telegram.exe"]
+        assert len(tg_cands) == 1
+        assert tg_cands[0]["occurrences"] == 4
+        assert len(tg_cands[0]["similar_event_ids"]) == 4
+
+        res_resolve = client.post(
+            "/api/audit/false-positives/resolve",
+            headers=headers,
+            json={
+                "event_id": tg_cands[0]["event_id"],
+                "extra_event_ids": tg_cands[0]["similar_event_ids"],
+                "resolution": "confirm_block",
+            },
+        )
+        assert res_resolve.status_code == 200
+        assert len(res_resolve.json()["resolved_event_ids"]) == 4
+
+        fp_after = client.get("/api/audit/false-positives", headers=headers).json()
+        assert [c for c in fp_after["candidates"] if c["app_or_domain"] == "Telegram.exe"] == []
+
+
+def test_centered_deck_rect_and_blocked_list_shell_ui(tmp_env) -> None:
+    from zeronoise.adapters.windows.desktop_shell import compute_centered_deck_rect
+
+    wx, wy, dw, dh = compute_centered_deck_rect((0, 0, 1920, 1040))
+    assert wx == (1920 - dw) // 2
+    assert wy == (1040 - dh) // 2
+
+    wx2, wy2, dw2, dh2 = compute_centered_deck_rect((1920, 0, 3840, 1080))
+    assert wx2 == 1920 + (1920 - dw2) // 2
+    assert wy2 == (1080 - dh2) // 2
+
+    app = create_app(env=tmp_env, secret_backend=InMemorySecretBackend())
+    with TestClient(app) as client:
+        html_resp = client.get("/shell")
+        js_resp = client.get("/shell/static/shell.js")
+        assert html_resp.status_code == 200 and js_resp.status_code == 200
+        assert "btnToggleBlockedList" in html_resp.text
+        assert "blockedRecentPanel" in html_resp.text
+        assert "blockedRecentList" in html_resp.text
+        assert "onclick=" not in html_resp.text.lower()
+        assert "innerHTML" not in js_resp.text and "eval(" not in js_resp.text

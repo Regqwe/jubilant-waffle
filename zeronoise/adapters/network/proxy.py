@@ -449,9 +449,9 @@ class InProcessNetworkController:
             time.sleep(0.08)
         return False
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, allow_blocking: bool = False) -> dict[str, Any]:
         net_cfg = self.cfg_mgr.get_network()
-        vpns = detect_active_vpn_adapters()
+        vpns = detect_active_vpn_adapters(allow_blocking=allow_blocking)
         with self._lock:
             alive = self._running and self._thread is not None and self._thread.is_alive()
             stats = self._addon.service.stats() if self._addon is not None else {}

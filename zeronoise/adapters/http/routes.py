@@ -56,6 +56,7 @@ from zeronoise.adapters.network.windows_env import (
     is_windows_admin,
     launch_elevated_network_worker,
 )
+from zeronoise.core.domain.audit import deduplicate_similar_items
 from zeronoise.core.domain.models import (
     ActiveWindowContext,
     BBox,
@@ -654,6 +655,49 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         )
         return payload
 
+    @app.get("/api/blocked/recent", dependencies=[auth_dep])
+    async def list_recent_blocked(
+        limit: int = Query(40, ge=1, le=200),
+        dedup: bool = Query(True),
+    ) -> dict[str, Any]:
+        fetch_lim = min(250, limit * 4) if dedup else limit
+        rows = await asyncio.to_thread(container.event_repo.list_blocks, limit=fetch_lim, include_resolved=True)
+        total_raw = len(rows)
+        if dedup:
+            clusters = deduplicate_similar_items(
+                rows,
+                key_fn=lambda r: str(r.get("app_or_domain") or r.get("source") or ""),
+                text_fn=lambda r: str(r.get("title") or r.get("url") or r.get("reason") or ""),
+                id_fn=lambda r: int(r.get("id") or 0),
+                threshold=0.78,
+            )
+        else:
+            clusters = [
+                {"item": r, "occurrences": 1, "similar_ids": [int(r.get("id") or 0)]}
+                for r in rows
+            ]
+        items: list[dict[str, Any]] = []
+        for cl in clusters[:limit]:
+            r = cl["item"]
+            items.append(
+                {
+                    "event_id": int(r.get("id") or 0),
+                    "ts": float(r.get("ts") or 0.0),
+                    "source": str(r.get("source") or ""),
+                    "app_or_domain": str(r.get("app_or_domain") or ""),
+                    "url": str(r.get("url") or ""),
+                    "title": str(r.get("title") or ""),
+                    "action": str(r.get("action") or ""),
+                    "category": str(r.get("category") or ""),
+                    "reason": str(r.get("reason") or ""),
+                    "engine_layer": str(r.get("engine_layer") or ""),
+                    "audit_status": str(r.get("audit_status") or ""),
+                    "occurrences": int(cl["occurrences"]),
+                    "similar_event_ids": list(cl["similar_ids"]),
+                }
+            )
+        return {"items": items, "total_raw": total_raw, "unique_count": len(items)}
+
     @app.get("/api/audit/false-positives", dependencies=[auth_dep])
     async def get_false_positives(
         limit: int = Query(150, ge=1, le=300),
@@ -686,6 +730,7 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
                 event_id=req.event_id,
                 resolution=req.resolution,
                 rule_id=req.rule_id,
+                extra_event_ids=req.extra_event_ids,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -848,7 +893,7 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         net_cfg = container.config_manager.get_network()
         ca_status = await asyncio.to_thread(container.network_controller.ca_manager.status)
         ctrl_status = await asyncio.to_thread(container.network_controller.status)
-        vpn_adapters = ctrl_status.get("vpn_adapters") or await asyncio.to_thread(detect_active_vpn_adapters)
+        vpn_adapters = ctrl_status.get("vpn_adapters") or detect_active_vpn_adapters(allow_blocking=False)
         workers = container.data_hub.list_workers()
         net_online = bool(ctrl_status.get("running")) or any(
             w.worker_id == "network_mitm" and w.status == "online" for w in workers

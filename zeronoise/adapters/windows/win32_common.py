@@ -512,6 +512,28 @@ def focus_window(hwnd: int) -> bool:
     return bool(USER32.SetForegroundWindow(h))
 
 
+def position_and_focus_window(
+    hwnd: int,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    *,
+    resize: bool = False,
+) -> bool:
+    """Restores, positions, optionally resizes, and focuses a top-level Win32 window."""
+    if USER32 is None or not hwnd:
+        return False
+    hw = wintypes.HWND(hwnd)
+    if USER32.IsIconic(hw):
+        USER32.ShowWindow(hw, SW_RESTORE)
+    else:
+        USER32.ShowWindow(hw, SW_SHOW)
+    flags = SWP_NOZORDER | (0 if resize else SWP_NOSIZE)
+    USER32.SetWindowPos(hw, 0, int(x), int(y), int(w), int(h), flags)
+    return bool(USER32.SetForegroundWindow(hw))
+
+
 def minimize_window(hwnd: int) -> bool:
     if USER32 is None or not hwnd:
         return False
