@@ -275,6 +275,20 @@ textarea { resize: vertical; min-height: 68px; }
 
 .scroll-mini { max-height: 150px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
 .scroll-list { max-height: 230px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
+.scroll-list-tall { max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
+.full-list { display: flex; flex-direction: column; gap: 6px; }
+.recheck-result {
+  margin-top: 4px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  background: rgba(56, 189, 248, 0.12);
+  color: #bae6fd;
+}
+.recheck-result.block {
+  background: rgba(251, 113, 133, 0.16);
+  color: #fecdd3;
+}
 
 .samples-grid {
   display: grid;

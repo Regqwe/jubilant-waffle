@@ -612,10 +612,10 @@ class UiaComReader:
         hwnd: int,
         clip_rect: tuple[int, int, int, int],
         *,
-        max_nodes: int = 360,
-        max_items: int = 35,
+        max_nodes: int = 520,
+        max_items: int = 45,
     ) -> list[dict[str, Any]]:
-        """Scans visible ControlView items inside clip_rect via spatial ElementFromPoint grid + BFS."""
+        """Scans visible ControlView items inside clip_rect via dense spatial ElementFromPoint grid + BFS."""
         if sys.platform != "win32" or not hwnd:
             return []
         cx, cy, cw, ch = clip_rect
@@ -680,29 +680,43 @@ class UiaComReader:
             )(walker, node, ctypes.byref(out))
             return out if hr == 0 else ctypes.c_void_p()
 
-        def _collect_child_text(wv, parent: ctypes.c_void_p, limit: int = 10) -> str:
+        def _collect_child_text(wv, parent: ctypes.c_void_p, limit: int = 16, max_depth: int = 3) -> str:
             parts: list[str] = []
-            ch_ptr = _first_child(wv, parent)
-            steps = 0
-            while ch_ptr.value and steps < limit:
-                to_release.append(ch_ptr)
-                nm, _, _ = _get_props(ch_ptr)
-                if nm and nm.strip():
-                    parts.append(nm.strip())
-                steps += 1
-                ch_ptr = _next_sibling(wv, ch_ptr)
+            seen_parts: set[str] = set()
+
+            def _walk(node_ptr: ctypes.c_void_p, depth: int) -> None:
+                if len(parts) >= limit or depth > max_depth:
+                    return
+                ch_ptr = _first_child(wv, node_ptr)
+                steps = 0
+                while ch_ptr.value and len(parts) < limit and steps < limit:
+                    to_release.append(ch_ptr)
+                    nm, _, _ = _get_props(ch_ptr)
+                    clean = (nm or "").strip()
+                    if clean and clean not in seen_parts:
+                        seen_parts.add(clean)
+                        parts.append(clean)
+                    if depth < max_depth and len(parts) < limit:
+                        _walk(ch_ptr, depth + 1)
+                    steps += 1
+                    ch_ptr = _next_sibling(wv, ch_ptr)
+
+            _walk(parent, 1)
             return " ".join(parts)
 
         results: list[dict[str, Any]] = []
         seen_keys: set[tuple[int, int, int, int]] = set()
-        # ListItem=50007, Text=50020, Group=50026, Custom=50025, DataItem=50029
-        _ITEM_TYPES = {50007, 50025, 50026, 50029, 50020}
+        # Button=50000, Edit=50004, ListItem=50007, Text=50020, Custom=50025, Group=50026, DataItem=50029, Document=50030, Pane=50033
+        _ITEM_TYPES = {50000, 50004, 50007, 50020, 50025, 50026, 50029, 50030, 50033}
 
         def _try_append(wv, elem: ctypes.c_void_p, nm: str, ct_val: int, box: tuple[int, int, int, int] | None) -> bool:
             if box is None or ct_val not in _ITEM_TYPES:
                 return False
             bx, by, bw, bh = box
-            if bw < 60 or bh < 20 or bh > int(ch * 0.72):
+            if bw < 50 or bh < 18 or bh > int(ch * 0.95):
+                return False
+            # Reject whole-container background panes wrapping the entire clip_rect
+            if ct_val in {50025, 50026, 50030, 50033} and bw >= int(cw * 0.96) and bh >= int(ch * 0.94):
                 return False
             ix0 = max(cx, bx)
             iy0 = max(cy, by)
@@ -715,8 +729,10 @@ class UiaComReader:
             if key in seen_keys:
                 return True
             text = (nm or "").strip()
-            if not text and ct_val in {50007, 50025, 50026, 50029}:
-                text = _collect_child_text(wv, elem, limit=10)
+            if not text or (len(text) < 12 and ct_val in {50007, 50025, 50026, 50029, 50030, 50033}):
+                deep = _collect_child_text(wv, elem, limit=16, max_depth=3)
+                if deep and len(deep) > len(text):
+                    text = deep
             if not text or len(text) < 3:
                 return False
             seen_keys.add(key)
@@ -747,9 +763,9 @@ class UiaComReader:
             wv = _vt(walker)
 
             # 1. Fast spatial ElementFromPoint grid inside clip_rect (reaches deep Chromium/Telegram messages cleanly)
-            step_y = max(48, ch // 10)
-            xs = [cx + max(16, int(cw * 0.30)), cx + max(24, int(cw * 0.65))]
-            ys = list(range(cy + 24, cy2 - 12, step_y))[:10]
+            step_y = max(34, ch // 18)
+            xs = [cx + max(16, int(cw * 0.22)), cx + max(24, int(cw * 0.52)), cx + max(32, int(cw * 0.78))]
+            ys = list(range(cy + 18, cy2 - 10, step_y))[:22]
             efp_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.POINT, ctypes.POINTER(ctypes.c_void_p))(uv[7])
             for py in ys:
                 if len(results) >= max_items:

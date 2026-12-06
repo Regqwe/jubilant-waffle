@@ -6,7 +6,7 @@
   let ws = null;
 
   let activeTab = "blocking";
-  let blockedListOpen = false;
+  let auditViewMode = "all";
   let refreshInFlight = false;
   let currentMode = "focus";
   let currentCensorMode = "strict_hide";
@@ -591,70 +591,9 @@
   }
 
   function renderBlockedRecent(data) {
-    const items = Array.isArray(data && data.items) ? data.items : [];
-    cachedBlockedItems = items;
-    const badge = document.getElementById("blockedRecentBadge");
-    if (badge) {
-      badge.textContent = String(items.length);
-    }
-    if (!blockedListOpen) return;
-
-    const list = document.getElementById("blockedRecentList");
-    if (!list) return;
-    list.replaceChildren();
-    if (!items.length) {
-      list.appendChild(el("div", "muted", "Пока ничего не заблокировано."));
-      return;
-    }
-
-    for (const item of items) {
-      const row = el("div", "list-item");
-      const main = el("div", "list-main");
-      const titleLine = el("div", "preview-title");
-      titleLine.appendChild(el("span", "scope-pill", item.category || item.action || "BLOCK"));
-      const appDom = item.app_or_domain || item.source || "ZeroNoise";
-      const labelTxt = item.title && item.title !== appDom ? `${appDom}: ${item.title}` : appDom;
-      titleLine.appendChild(document.createTextNode(labelTxt));
-      if (Number(item.occurrences || 1) > 1) {
-        titleLine.appendChild(el("span", "dup-pill", `×${item.occurrences}`));
-      }
-      main.appendChild(titleLine);
-
-      const metaParts = [formatTs(item.ts)];
-      if (item.engine_layer) metaParts.push(item.engine_layer);
-      if (item.reason) metaParts.push(item.reason);
-      main.appendChild(el("div", "blocked-meta", metaParts.join(" · ")));
-
-      const acts = el("div", "list-actions");
-      const btnAllow = el("button", "btn-sm primary", "Разрешить");
-      btnAllow.type = "button";
-      btnAllow.addEventListener("click", async () => {
-        markLocalAction();
-        cachedBlockedItems = cachedBlockedItems.filter((x) => x.event_id !== item.event_id);
-        renderBlockedRecent({ items: cachedBlockedItems });
-        try {
-          const resType = item.app_or_domain && item.app_or_domain.includes(".") && !item.app_or_domain.toLowerCase().endsWith(".exe")
-            ? "whitelist_domain"
-            : "confirm_block";
-          await api("/api/audit/false-positives/resolve", {
-            method: "POST",
-            body: JSON.stringify({
-              event_id: item.event_id,
-              extra_event_ids: item.similar_event_ids || [],
-              resolution: resType,
-            }),
-          });
-          if (resType === "whitelist_domain") {
-            refreshRules().catch(() => {});
-          }
-        } catch (err) {
-          showError(err.message);
-          await refreshBlockedRecent();
-        }
-      });
-      acts.appendChild(btnAllow);
-      row.append(main, acts);
-      list.appendChild(row);
+    cachedBlockedItems = Array.isArray(data && data.items) ? data.items : [];
+    if (auditViewMode === "all") {
+      renderAuditOrBlockedList();
     }
   }
 
@@ -795,33 +734,72 @@
   }
 
   function renderFalsePositives(auditData) {
+    cachedFpCandidates = Array.isArray(auditData && auditData.candidates) ? auditData.candidates : [];
+    if (auditViewMode === "fp") {
+      renderAuditOrBlockedList();
+    }
+  }
+
+  function renderAuditOrBlockedList() {
     const list = document.getElementById("fpAuditList");
     if (!list) return;
     list.replaceChildren();
-    const candidates = Array.isArray(auditData && auditData.candidates) ? auditData.candidates : [];
-    cachedFpCandidates = candidates;
-    document.getElementById("fpCountBadge").textContent = String(candidates.length);
-    if (!candidates.length) {
-      list.appendChild(el("div", "muted", "Ошибочных блокировок не найдено."));
+
+    const btnAll = document.getElementById("btnAuditModeAll");
+    const btnFp = document.getElementById("btnAuditModeFp");
+    if (btnAll) btnAll.classList.toggle("active", auditViewMode === "all");
+    if (btnFp) btnFp.classList.toggle("active", auditViewMode === "fp");
+
+    const items = auditViewMode === "fp" ? cachedFpCandidates : cachedBlockedItems;
+    document.getElementById("fpCountBadge").textContent = String(items.length);
+
+    if (!items.length) {
+      list.appendChild(
+        el(
+          "div",
+          "muted",
+          auditViewMode === "fp" ? "Подозрительных блокировок не найдено." : "Пока ничего не заблокировано."
+        )
+      );
       return;
     }
-    for (const c of candidates.slice(0, 20)) {
+
+    for (const c of items.slice(0, 30)) {
       const row = el("div", "list-item");
       const main = el("div", "list-main");
-      main.appendChild(el("span", c.fp_risk_score >= 0.65 ? "risk-pill high" : "risk-pill", `${Math.round(c.fp_risk_score * 100)}%`));
-      main.appendChild(document.createTextNode(`${c.app_or_domain || c.source}: ${c.title || c.reason}`));
-      if (Number(c.occurrences || 1) > 1) {
-        main.appendChild(el("span", "dup-pill", `×${c.occurrences}`));
+      const head = el("div", "preview-title");
+      if (auditViewMode === "fp" && c.fp_risk_score !== undefined) {
+        head.appendChild(el("span", c.fp_risk_score >= 0.65 ? "risk-pill high" : "risk-pill", `${Math.round(c.fp_risk_score * 100)}%`));
+      } else {
+        head.appendChild(el("span", "scope-pill", c.category || c.action || "BLOCK"));
       }
+      const appDom = c.app_or_domain || c.source || "ZeroNoise";
+      const titleTxt = c.title && c.title !== appDom ? `${appDom}: ${c.title}` : appDom;
+      head.appendChild(document.createTextNode(titleTxt));
+      if (Number(c.occurrences || 1) > 1) {
+        head.appendChild(el("span", "dup-pill", `×${c.occurrences}`));
+      }
+      main.appendChild(head);
+
+      const metaParts = [formatTs(c.ts)];
+      if (c.engine_layer) metaParts.push(c.engine_layer);
+      if (c.reason) metaParts.push(c.reason);
+      main.appendChild(el("div", "blocked-meta", metaParts.join(" · ")));
+
+      const recheckBox = el("div", "recheck-result hidden");
+      main.appendChild(recheckBox);
+
       const acts = el("div", "list-actions");
-      if (c.app_or_domain) {
-        const bAllow = el("button", "btn-sm primary", "Разрешить");
-        bAllow.type = "button";
-        bAllow.addEventListener("click", async () => {
-          markLocalAction();
-          cachedFpCandidates = cachedFpCandidates.filter((x) => x.event_id !== c.event_id);
-          renderFalsePositives({ candidates: cachedFpCandidates });
-          try {
+      const isDomain = Boolean(appDom && appDom.includes(".") && !appDom.toLowerCase().endsWith(".exe"));
+      const bAllow = el("button", "btn-sm primary", "Разрешить");
+      bAllow.type = "button";
+      bAllow.addEventListener("click", async () => {
+        markLocalAction();
+        cachedFpCandidates = cachedFpCandidates.filter((x) => x.event_id !== c.event_id);
+        cachedBlockedItems = cachedBlockedItems.filter((x) => x.event_id !== c.event_id);
+        renderAuditOrBlockedList();
+        try {
+          if (isDomain) {
             await api("/api/audit/false-positives/resolve", {
               method: "POST",
               body: JSON.stringify({
@@ -831,19 +809,49 @@
               }),
             });
             refreshRules().catch(() => {});
-          } catch (err) {
-            showError(err.message);
-            await refreshAudit();
+          } else {
+            await api("/api/feedback", {
+              method: "POST",
+              body: JSON.stringify({
+                text: c.title || c.reason || appDom,
+                app: appDom,
+                desired_action: "ALLOW",
+              }),
+            });
           }
+        } catch (err) {
+          showError(err.message);
+          await Promise.all([refreshBlockedRecent(), refreshAudit()]);
+        }
+      });
+      acts.appendChild(bAllow);
+
+      const bRecheck = el("button", "btn-sm", "Перепроверить");
+      bRecheck.type = "button";
+      bRecheck.addEventListener("click", withBusy(bRecheck, async () => {
+        const res = await api("/api/blocking/test-abstract", {
+          method: "POST",
+          body: JSON.stringify({
+            text: c.title || c.reason || appDom,
+            app_or_domain: appDom,
+            description: document.getElementById("blockDescriptionInput").value.trim(),
+          }),
         });
-        acts.appendChild(bAllow);
-      }
+        recheckBox.classList.remove("hidden", "block");
+        if (res.verdict === "BLOCK") recheckBox.classList.add("block");
+        const verdictRu = res.verdict === "BLOCK" ? "БЛОК" : "ПРОПУСК";
+        const msTxt = res.latency_ms ? ` · ${res.latency_ms} мс` : "";
+        recheckBox.textContent = `${verdictRu} [${res.layer}] (${Math.round((res.confidence || 0) * 100)}%)${msTxt}: ${res.reason || res.category}`;
+      }));
+      acts.appendChild(bRecheck);
+
       const bOk = el("button", "btn-sm", "Ок");
       bOk.type = "button";
       bOk.addEventListener("click", async () => {
         markLocalAction();
         cachedFpCandidates = cachedFpCandidates.filter((x) => x.event_id !== c.event_id);
-        renderFalsePositives({ candidates: cachedFpCandidates });
+        cachedBlockedItems = cachedBlockedItems.filter((x) => x.event_id !== c.event_id);
+        renderAuditOrBlockedList();
         try {
           await api("/api/audit/false-positives/resolve", {
             method: "POST",
@@ -855,7 +863,7 @@
           });
         } catch (err) {
           showError(err.message);
-          await refreshAudit();
+          await Promise.all([refreshBlockedRecent(), refreshAudit()]);
         }
       });
       acts.appendChild(bOk);
@@ -1002,11 +1010,9 @@
       document.getElementById(paneId).classList.toggle("active", k === tab);
     }
     if (tab === "logs") {
-      Promise.all([refreshLogs(), refreshAudit(), refreshNetwork()]).catch((e) => showError(e.message));
+      Promise.all([refreshLogs(), refreshBlockedRecent(), refreshAudit(), refreshNetwork()]).catch((e) => showError(e.message));
     } else if (tab === "settings") {
       refreshBudgetAndRuntime().catch((e) => showError(e.message));
-    } else if (tab === "blocking" && blockedListOpen) {
-      refreshBlockedRecent().catch((e) => showError(e.message));
     }
   }
 
@@ -1072,11 +1078,7 @@
         return;
       }
       if (etype === "decision.blocked" || etype === "event.blocked") {
-        const badge = document.getElementById("blockedRecentBadge");
-        if (badge && !blockedListOpen) {
-          badge.textContent = String((Number(badge.textContent || "0") || 0) + 1);
-        }
-        if (blockedListOpen) {
+        if (activeTab === "logs") {
           scheduleScoped("blocked_recent", refreshBlockedRecent, 320);
         }
         return;
@@ -1401,20 +1403,17 @@
     }
   }));
 
-  const btnToggleBlockedList = document.getElementById("btnToggleBlockedList");
-  const btnRefreshBlockedList = document.getElementById("btnRefreshBlockedList");
-  btnToggleBlockedList.addEventListener("click", () => {
-    blockedListOpen = !blockedListOpen;
-    document.getElementById("blockedRecentPanel").classList.toggle("hidden", !blockedListOpen);
-    btnRefreshBlockedList.classList.toggle("hidden", !blockedListOpen);
-    btnToggleBlockedList.textContent = blockedListOpen ? "Скрыть список" : "Показать список";
-    if (blockedListOpen) {
-      renderBlockedRecent({ items: cachedBlockedItems });
-      refreshBlockedRecent().catch((e) => showError(e.message));
-    }
+  document.getElementById("btnAuditModeAll").addEventListener("click", () => {
+    auditViewMode = "all";
+    renderAuditOrBlockedList();
+    refreshBlockedRecent().catch((e) => showError(e.message));
   });
 
-  btnRefreshBlockedList.addEventListener("click", withBusy(btnRefreshBlockedList, refreshBlockedRecent));
+  document.getElementById("btnAuditModeFp").addEventListener("click", () => {
+    auditViewMode = "fp";
+    renderAuditOrBlockedList();
+    refreshAudit().catch((e) => showError(e.message));
+  });
 
   document.getElementById("btnClearAllRules").addEventListener("click", async () => {
     markLocalAction();
@@ -1461,6 +1460,7 @@
       method: "POST",
       body: JSON.stringify({ use_ai: false }),
     });
+    auditViewMode = "fp";
     renderFalsePositives(data);
   }));
 

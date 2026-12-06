@@ -36,6 +36,7 @@ _BLOCKED_PAGE_HTML = """<!doctype html>
 _CHARSET_RE = re.compile(r"charset\s*=\s*['\"]?([a-zA-Z0-9._-]+)", re.IGNORECASE)
 _MAX_BRIDGE_BODY_BYTES = 256 * 1024
 _MAX_BRIDGE_ITEMS = 50
+_SPA_DYNAMIC_HOSTS = frozenset({"youtube.com", "m.youtube.com", "x.com", "twitter.com", "mobile.twitter.com"})
 
 
 def _lower_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -365,7 +366,8 @@ class NetworkFilterService:
                             if block.url:
                                 preblocked_urls.append(block.url)
 
-                if blocked_spans and not is_spa_hydrated_html(html_text):
+                is_spa_host = (normalize_domain(flow.host) or "") in _SPA_DYNAMIC_HOSTS
+                if blocked_spans and not is_spa_host and not is_spa_hydrated_html(html_text):
                     html_text = remove_html_spans(html_text, blocked_spans)
                     self._stats["html_blocks_removed"] += len(blocked_spans)
                     changed = True
@@ -399,6 +401,7 @@ class NetworkFilterService:
                 html_text = injected_html
                 changed = True
                 self._stats["html_injected"] += 1
+                flow.set_response_header("Cache-Control", "no-store, no-cache, must-revalidate")
 
         if changed:
             try:

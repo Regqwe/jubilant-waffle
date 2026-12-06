@@ -100,6 +100,7 @@ def _open_deck_fallback(base_url: str, data_dir: Path) -> None:
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            close_fds=True,
         )
         return
     webbrowser.open(url)
@@ -218,6 +219,7 @@ def _run_launcher(args: argparse.Namespace, cfg_mgr: ConfigManager) -> int:
         port=rt.port,
         log_level="warning",
         access_log=False,
+        timeout_graceful_shutdown=2,
     )
     server = uvicorn.Server(uvi_config)
     server_thread = threading.Thread(target=server.run, name="ZeroNoiseCoreHTTP", daemon=True)

@@ -863,6 +863,6 @@ def test_v033_zero_opacity_and_fast_agent_tabs(tmp_env) -> None:
     agent_js = (Path(__file__).resolve().parents[1] / "zeronoise" / "adapters" / "network" / "assets" / "agent.js").read_text(
         encoding="utf-8"
     )
-    assert "DEBOUNCE_MS = 220" in agent_js
+    assert "DEBOUNCE_MS = 75" in agent_js
     assert "pushState" in agent_js
     assert "collectTabChips" in agent_js

@@ -335,10 +335,10 @@ class LightCensorOverlayRenderer:
                 scan_targets.append(
                     {
                         "rid": "tg_search",
-                        "rx": 0.0,
+                        "rx": 0.06 if fg.bbox.w >= 680 else 0.01,
                         "ry": 0.04,
-                        "rw": 0.36 if fg.bbox.w >= 680 else 0.98,
-                        "rh": 0.95,
+                        "rw": 0.31 if fg.bbox.w >= 680 else 0.98,
+                        "rh": 0.94,
                         "keywords": tg_kws,
                         "abstract_prompt": custom_prompt,
                         "explicit_op": None,
@@ -351,9 +351,9 @@ class LightCensorOverlayRenderer:
                     scan_targets.append(
                         {
                             "rid": "tg_feed",
-                            "rx": 0.35,
+                            "rx": 0.36,
                             "ry": 0.08,
-                            "rw": 0.64,
+                            "rw": 0.63,
                             "rh": 0.86,
                             "keywords": tg_kws,
                             "abstract_prompt": custom_prompt,
@@ -369,6 +369,7 @@ class LightCensorOverlayRenderer:
             return
 
         new_masks: dict[str, dict[str, Any]] = {}
+        ai_batch: list[dict[str, Any]] = []
         now = time.monotonic()
 
         for target in scan_targets:
@@ -387,7 +388,6 @@ class LightCensorOverlayRenderer:
             if not items:
                 continue
 
-            ai_needed: list[tuple[str, str, dict[str, Any]]] = []
             for idx, item in enumerate(items):
                 txt = str(item.get("text") or "").strip()
                 if not txt:
@@ -436,55 +436,72 @@ class LightCensorOverlayRenderer:
                             if explicit_op is not None:
                                 mask_obj["explicit_opacity"] = explicit_op
                             new_masks[oid] = mask_obj
-                    else:
-                        ai_needed.append((thash, txt, item))
+                    elif len(ai_batch) < 20:
+                        ai_batch.append(
+                            {
+                                "rid": rid,
+                                "thash": thash,
+                                "txt": txt,
+                                "abs_prompt": abs_prompt,
+                                "explicit_op": explicit_op,
+                                "item": item,
+                            }
+                        )
 
-            if ai_needed and client is not None:
-                batch = ai_needed[:12]
-                obs_payload = [
-                    {
-                        "id": f"u_{rid}_{i}",
-                        "source": "uia",
-                        "app_or_domain": fg.process_name or "desktop",
-                        "title": txt[:300],
-                        "snippet": str(abs_prompt or txt[300:600]),
-                    }
-                    for i, (_th, txt, _it) in enumerate(batch)
-                ]
-                try:
-                    resp = client.post("/api/classify", {"items": obs_payload, "force_cloud": True})
-                    results = resp.get("results") if isinstance(resp, dict) else []
-                    if isinstance(results, list):
-                        by_id = {str(r.get("id")): r for r in results if isinstance(r, dict)}
-                        for i, (thash, _txt, item) in enumerate(batch):
-                            dec = by_id.get(f"u_{rid}_{i}")
-                            if not dec:
-                                continue
-                            verdict = str(dec.get("verdict") or "ALLOW").upper()
-                            cat = str(dec.get("category") or "фильтр")
-                            self._msg_verdict_cache[(rid, thash)] = (verdict, cat, time.monotonic())
-                            if len(self._msg_verdict_cache) > 500:
-                                self._msg_verdict_cache.clear()
-                            if verdict == "BLOCK":
-                                oid = f"msg_{rid}_ai_{i}"
-                                mask_obj = {
-                                    "id": oid,
-                                    "target_hwnd": fg.hwnd,
-                                    "x": int(item["x"]),
-                                    "y": int(item["y"]),
-                                    "w": int(item["w"]),
-                                    "h": int(item["h"]),
-                                    "title": "Скрыто ZeroNoise",
-                                    "badge_label": f"Скрыто ИИ: {cat}"[:44],
-                                    "color": "#0e1a30",
-                                    "accent": "#fcd34d",
-                                    "click_through": True,
-                                }
-                                if explicit_op is not None:
-                                    mask_obj["explicit_opacity"] = explicit_op
-                                new_masks[oid] = mask_obj
-                except Exception:
-                    pass
+        # Render local keyword & cached AI masks immediately (<30ms) without waiting on network
+        if new_masks:
+            with self._lock:
+                merged_local = {**self._message_masks, **new_masks}
+                if merged_local != self._message_masks:
+                    self._message_masks = merged_local
+                    self._dirty.set()
+
+        if ai_batch and client is not None:
+            obs_payload = [
+                {
+                    "id": f"u_{i}",
+                    "source": "uia",
+                    "app_or_domain": fg.process_name or "desktop",
+                    "title": entry["txt"][:300],
+                    "snippet": str(entry["abs_prompt"] or entry["txt"][300:600]),
+                }
+                for i, entry in enumerate(ai_batch)
+            ]
+            try:
+                resp = client.post("/api/classify", {"items": obs_payload, "force_cloud": True})
+                results = resp.get("results") if isinstance(resp, dict) else []
+                if isinstance(results, list):
+                    by_id = {str(r.get("id")): r for r in results if isinstance(r, dict)}
+                    for i, entry in enumerate(ai_batch):
+                        dec = by_id.get(f"u_{i}")
+                        if not dec:
+                            continue
+                        verdict = str(dec.get("verdict") or "ALLOW").upper()
+                        cat = str(dec.get("category") or "фильтр")
+                        self._msg_verdict_cache[(entry["rid"], entry["thash"])] = (verdict, cat, time.monotonic())
+                        if len(self._msg_verdict_cache) > 500:
+                            self._msg_verdict_cache.clear()
+                        if verdict == "BLOCK":
+                            item = entry["item"]
+                            oid = f"msg_{entry['rid']}_ai_{i}"
+                            mask_obj = {
+                                "id": oid,
+                                "target_hwnd": fg.hwnd,
+                                "x": int(item["x"]),
+                                "y": int(item["y"]),
+                                "w": int(item["w"]),
+                                "h": int(item["h"]),
+                                "title": "Скрыто ZeroNoise",
+                                "badge_label": f"Скрыто ИИ: {cat}"[:44],
+                                "color": "#0e1a30",
+                                "accent": "#fcd34d",
+                                "click_through": True,
+                            }
+                            if entry["explicit_op"] is not None:
+                                mask_obj["explicit_opacity"] = entry["explicit_op"]
+                            new_masks[oid] = mask_obj
+            except Exception:
+                pass
 
         with self._lock:
             if new_masks != self._message_masks:
@@ -497,7 +514,7 @@ class LightCensorOverlayRenderer:
                 self._scan_messages_once()
             except Exception:
                 pass
-            self._scan_wake.wait(timeout=0.15)
+            self._scan_wake.wait(timeout=0.10)
             self._scan_wake.clear()
 
     def _sync_windows(self) -> None:

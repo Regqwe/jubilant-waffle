@@ -24,14 +24,19 @@
     } catch {}
   }
 
-  const SEMANTIC_CARD_SELECTOR = 'article,[role="article"],aside,.card,.post,.feed-item';
-  const TAB_CHIP_SELECTOR = '[role="tab"],[role="tablist"] button,[role="tablist"] a';
+  const hostDomain = (location.hostname || "").replace(/^www\./i, "").toLowerCase();
+  const IS_YOUTUBE = hostDomain === "youtube.com" || hostDomain.endsWith(".youtube.com");
+  const IS_SOCIAL_FEED = ["x.com", "twitter.com", "reddit.com", "threads.net", "vk.com", "bsky.app"].some(
+    (h) => hostDomain === h || hostDomain.endsWith(`.${h}`)
+  );
+
+  const SEMANTIC_CARD_SELECTOR = 'article,[role="article"],[data-testid="tweet"],aside,.card,.post,.feed-item';
+  const TAB_CHIP_SELECTOR = '[role="tab"],[role="tablist"] button,[role="tablist"] a,yt-chip-cloud-chip-renderer,iron-selector button,chip-shape button';
   const DURATION_ONLY_RE = /^\d{1,2}:\d{2}(:\d{2})?$/;
   const UNIVERSAL_TAB_RE = /^(все|all|главная|home)$/i;
-  const MAX_BATCH = 40;
-  const MIN_IMMEDIATE_FLUSH = 4;
-  const DEBOUNCE_MS = 220;
-  const hostDomain = (location.hostname || "").replace(/^www\./i, "").toLowerCase();
+  const MAX_BATCH = 24;
+  const MIN_IMMEDIATE_FLUSH = 2;
+  const DEBOUNCE_MS = 75;
 
   const pendingQueue = [];
   const inFlightKeys = new Set();
@@ -113,11 +118,16 @@
   }
 
   function isMainReadingBlock(el) {
+    if (IS_SOCIAL_FEED) return false;
+    if (el.closest('[data-testid="cellInnerDiv"],[aria-label*="Timeline"],[aria-label*="Лента"]')) {
+      return false;
+    }
     if (el.tagName !== "ARTICLE" && el.getAttribute("role") !== "article") return false;
     const allArticles = document.querySelectorAll('article,[role="article"]');
-    if (allArticles.length <= 1) return true;
+    const txtLen = (el.innerText || el.textContent || "").trim().length;
+    if (allArticles.length <= 1 && txtLen > 1400) return true;
     const rect = el.getBoundingClientRect();
-    if (rect.height > window.innerHeight * 0.85 && (el.innerText || "").length > 1800) {
+    if (rect.height > window.innerHeight * 0.85 && txtLen > 1800) {
       return true;
     }
     return false;
@@ -125,7 +135,10 @@
 
   function looksLikeRepeatingCard(el) {
     if (!(el instanceof HTMLElement)) return false;
-    if (el.matches("nav,header,footer,form,script,style")) return false;
+    if (el.matches("nav,header,footer,form,script,style,aside")) return false;
+    if (el.closest("nav,header,footer,[role='navigation'],[role='banner']")) return false;
+    if (el.querySelector('article,[role="article"],[data-testid="tweet"]')) return false;
+    if (el.querySelectorAll("a[href]").length > 12) return false;
     const txt = (el.textContent || "").trim().replace(/\s+/g, " ");
     if (txt.length < 8 || txt.length > 800) return false;
     return Boolean(el.querySelector("a[href]"));
@@ -158,14 +171,14 @@
     if (!root || typeof root.querySelectorAll !== "function") return found;
     if (root instanceof HTMLElement && root.matches(TAB_CHIP_SELECTOR)) {
       const txt = (root.textContent || root.getAttribute("aria-label") || "").trim().replace(/\s+/g, " ");
-      if (txt.length >= 3 && txt.length <= 60 && !UNIVERSAL_TAB_RE.test(txt)) {
+      if (txt.length >= 2 && txt.length <= 60 && !UNIVERSAL_TAB_RE.test(txt)) {
         found.push(root);
       }
     }
     for (const node of root.querySelectorAll(TAB_CHIP_SELECTOR)) {
       if (!(node instanceof HTMLElement)) continue;
       const txt = (node.textContent || node.getAttribute("aria-label") || "").trim().replace(/\s+/g, " ");
-      if (txt.length >= 3 && txt.length <= 60 && !UNIVERSAL_TAB_RE.test(txt)) {
+      if (txt.length >= 2 && txt.length <= 60 && !UNIVERSAL_TAB_RE.test(txt)) {
         found.push(node);
       }
     }
@@ -179,7 +192,7 @@
 
     if (el.matches(TAB_CHIP_SELECTOR)) {
       const tabTitle = (el.textContent || el.getAttribute("aria-label") || "").trim().replace(/\s+/g, " ");
-      if (tabTitle.length < 3 || tabTitle.length > 60 || UNIVERSAL_TAB_RE.test(tabTitle)) return null;
+      if (tabTitle.length < 2 || tabTitle.length > 60 || UNIVERSAL_TAB_RE.test(tabTitle)) return null;
       const tabUrl = `${location.origin}${location.pathname}#tab:${tabTitle.toLowerCase()}`;
       return {
         key: `tab|${tabTitle.toLowerCase()}`,
@@ -191,13 +204,31 @@
     }
 
     let rawTitle = "";
-    const headingNode = el.querySelector("h1, h2, h3, h4, [role='heading']");
-    if (headingNode) {
-      const hTxt = (headingNode.textContent || headingNode.getAttribute("aria-label") || "").trim().replace(/\s+/g, " ");
-      if (hTxt && !DURATION_ONLY_RE.test(hTxt)) {
-        rawTitle = hTxt;
+    const tweetTextNode = el.querySelector('[data-testid="tweetText"]');
+    if (tweetTextNode) {
+      const bodyTxt = (tweetTextNode.textContent || "").trim().replace(/\s+/g, " ");
+      const userNode = el.querySelector('[data-testid="User-Name"]');
+      const userTxt = userNode ? (userNode.textContent || "").trim().replace(/\s+/g, " ") : "";
+      if (bodyTxt) {
+        rawTitle = userTxt && userTxt.length <= 80 ? `${userTxt}: ${bodyTxt}` : bodyTxt;
       }
     }
+
+    if (!rawTitle) {
+      const headingNode = el.querySelector("h1, h2, h3, h4, [role='heading']");
+      if (headingNode) {
+        const hTxt = (headingNode.textContent || headingNode.getAttribute("aria-label") || "").trim().replace(/\s+/g, " ");
+        if (hTxt && !DURATION_ONLY_RE.test(hTxt)) {
+          rawTitle = hTxt;
+        }
+      }
+    }
+
+    const fullText = (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ");
+    if (rawTitle.length < 4 && el.matches('article,[role="article"],[data-testid="tweet"]') && fullText.length >= 12) {
+      rawTitle = fullText;
+    }
+
     if (rawTitle.length < 4) {
       let best = rawTitle;
       for (const link of el.querySelectorAll("a[title], a[aria-label], a[href]")) {
@@ -215,15 +246,14 @@
       rawTitle = best;
     }
     if (!rawTitle) {
-      rawTitle = (el.textContent || "").trim().replace(/\s+/g, " ");
+      rawTitle = fullText;
     }
     if (!rawTitle || rawTitle.length < 4 || DURATION_ONLY_RE.test(rawTitle)) return null;
 
-    const linkNode = el.querySelector("a[href]");
+    const linkNode = el.querySelector('a[href*="/status/"], a[href]');
     const rawUrl = linkNode ? linkNode.href || "" : location.href;
 
-    const fullText = (el.textContent || "").trim().replace(/\s+/g, " ");
-    const snippet = fullText === rawTitle ? "" : fullText.slice(0, 240);
+    const snippet = fullText === rawTitle ? "" : fullText.slice(0, 400);
     const key = `${rawUrl}|${rawTitle.slice(0, 120)}`;
     return {
       key,
@@ -321,7 +351,7 @@
     if (!pendingQueue.length) return;
     const chunk = pendingQueue.splice(0, MAX_BATCH);
     if (pendingQueue.length) {
-      batchTimer = setTimeout(flushBatch, 20);
+      batchTimer = setTimeout(flushBatch, 15);
     }
 
     const itemsPayload = [];
@@ -346,6 +376,12 @@
         const entry = byId.get(dec.id);
         if (!entry) continue;
         inFlightKeys.delete(entry.info.key);
+        if (dec.deferred) {
+          entry.el.classList.remove("zn-pending");
+          delete entry.el.dataset.znKey;
+          cardRegistry.delete(entry.el);
+          continue;
+        }
         if (entry.el.dataset.znKey === entry.info.key) {
           applyVerdict(entry.el, dec.verdict);
         }
@@ -382,7 +418,9 @@
 
     if (inFlightKeys.has(info.key)) return;
     inFlightKeys.add(info.key);
-    el.classList.add("zn-pending");
+    if (!info.isTab && !IS_YOUTUBE) {
+      el.classList.add("zn-pending");
+    }
     pendingQueue.push({ el, info });
     if (pendingQueue.length >= MIN_IMMEDIATE_FLUSH) {
       if (batchTimer) clearTimeout(batchTimer);
@@ -394,6 +432,12 @@
 
   function scanRoot(root) {
     if (!root || typeof root.querySelectorAll !== "function") return;
+    if (IS_YOUTUBE) {
+      for (const chip of collectTabChips(root)) {
+        scheduleCard(chip);
+      }
+      return;
+    }
     if (root instanceof HTMLElement && root.matches(SEMANTIC_CARD_SELECTOR)) {
       scheduleCard(root);
     }
@@ -410,8 +454,8 @@
 
   function scheduleSpaRescans() {
     const rescan = () => scanRoot(document.body || document.documentElement);
-    setTimeout(rescan, 180);
-    setTimeout(rescan, 650);
+    setTimeout(rescan, 100);
+    setTimeout(rescan, 450);
   }
 
   function start() {
@@ -455,13 +499,13 @@
         scrollTimer = setTimeout(() => {
           scrollTimer = null;
           scanRoot(document.body || document.documentElement);
-        }, 250);
+        }, 110);
       },
       { passive: true }
     );
     setInterval(() => {
       scanRoot(document.body || document.documentElement);
-    }, 1000);
+    }, 600);
     window.addEventListener("popstate", scheduleSpaRescans);
     window.addEventListener("hashchange", scheduleSpaRescans);
   }

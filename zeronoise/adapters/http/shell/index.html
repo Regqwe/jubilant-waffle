@@ -129,29 +129,13 @@
 
           <div class="sub-card">
             <div class="row-between">
-              <div class="btn-row">
-                <strong>Сейчас заблокировано</strong>
-                <span class="badge" id="blockedRecentBadge">0</span>
-              </div>
-              <div class="btn-row">
-                <button type="button" id="btnToggleBlockedList" class="btn-sm primary">Показать список</button>
-                <button type="button" id="btnRefreshBlockedList" class="btn-sm hidden">Обновить</button>
-              </div>
-            </div>
-            <div id="blockedRecentPanel" class="hidden">
-              <div id="blockedRecentList" class="scroll-list"></div>
-            </div>
-          </div>
-
-          <div class="sub-card">
-            <div class="row-between">
               <div>
                 <strong>Правила блокировки</strong>
                 <span class="badge" id="rulesCountBadge">0</span>
               </div>
               <button type="button" id="btnClearAllRules" class="btn-sm danger">Очистить все</button>
             </div>
-            <div id="rulesList" class="scroll-list"></div>
+            <div id="rulesList" class="full-list"></div>
           </div>
         </section>
 
@@ -186,13 +170,17 @@
 
           <div class="sub-card">
             <div class="row-between">
-              <div>
-                <strong>Ошибочные блокировки</strong>
+              <div class="btn-row">
+                <strong>Заблокировано и проверка ошибок</strong>
                 <span class="badge" id="fpCountBadge">0</span>
               </div>
-              <button type="button" id="btnAuditLocal" class="btn-sm">Проверить (0 ток.)</button>
+              <div class="btn-row">
+                <button type="button" id="btnAuditModeAll" class="btn-sm active">Все заблокированные</button>
+                <button type="button" id="btnAuditModeFp" class="btn-sm">Подозрительные</button>
+                <button type="button" id="btnAuditLocal" class="btn-sm">Проверить (0 ток.)</button>
+              </div>
             </div>
-            <div id="fpAuditList" class="scroll-mini"></div>
+            <div id="fpAuditList" class="scroll-list-tall"></div>
           </div>
         </section>
 

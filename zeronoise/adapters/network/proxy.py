@@ -123,7 +123,11 @@ class HttpCoreBridgeClient:
             resp = await self._client.post(
                 f"{self.core_url}/api/classify",
                 headers=self._headers(),
-                json={"items": items, "fast_only": bool(fast_only)},
+                json={
+                    "items": items,
+                    "fast_only": bool(fast_only),
+                    "force_cloud": (not bool(fast_only)),
+                },
                 timeout=timeout_sec if timeout_sec is not None else 12.0,
             )
             if resp.status_code == 200:

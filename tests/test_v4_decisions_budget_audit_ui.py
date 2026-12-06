@@ -491,8 +491,37 @@ def test_centered_deck_rect_and_blocked_list_shell_ui(tmp_env) -> None:
         html_resp = client.get("/shell")
         js_resp = client.get("/shell/static/shell.js")
         assert html_resp.status_code == 200 and js_resp.status_code == 200
-        assert "btnToggleBlockedList" in html_resp.text
-        assert "blockedRecentPanel" in html_resp.text
-        assert "blockedRecentList" in html_resp.text
+        assert "btnAuditModeAll" in html_resp.text
+        assert "btnAuditModeFp" in html_resp.text
+        assert "fpAuditList" in html_resp.text
+        assert 'id="rulesList" class="full-list"' in html_resp.text
+        assert "btnToggleBlockedList" not in html_resp.text
         assert "onclick=" not in html_resp.text.lower()
         assert "innerHTML" not in js_resp.text and "eval(" not in js_resp.text
+
+
+def test_agent_js_youtube_tabs_only_and_twitter_text_and_csp() -> None:
+    from pathlib import Path
+    from zeronoise.core.domain.network import CspRewriter, HtmlInjector
+
+    agent_path = Path(__file__).resolve().parents[1] / "zeronoise" / "adapters" / "network" / "assets" / "agent.js"
+    js = agent_path.read_text(encoding="utf-8")
+    assert "IS_YOUTUBE" in js
+    assert "IS_SOCIAL_FEED" in js
+    assert '[data-testid="tweetText"]' in js
+    assert "DEBOUNCE_MS = 75" in js
+    low = js.lower()
+    assert "youtubei" not in low and "ytinitialdata" not in low and "ytd-" not in low
+
+    strict_style = "default-src 'none'; script-src 'nonce-orig1'; style-src 'nonce-st1'; connect-src 'self'"
+    rew, used_nonce = CspRewriter.rewrite(strict_style, nonce="ZN_N1")
+    assert used_nonce is True
+    assert rew is not None and "'nonce-ZN_N1'" in rew and "style-src 'nonce-st1' 'nonce-ZN_N1' 'self'" in rew
+
+    inj, ok = HtmlInjector.inject(
+        "<!doctype html><html><head></head><body><div>hi</div></body></html>",
+        bridge_prefix="/.__zeronoise__",
+        bridge_token="tok1",
+        nonce="ZN_N1",
+    )
+    assert ok and inj.count('nonce="ZN_N1"') == 2

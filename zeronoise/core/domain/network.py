@@ -151,7 +151,17 @@ class CspRewriter:
                 if style_target in index_by_name
                 else default_tokens
             )
-            if not _has_token_ci(inspect_style, "'self'") or _has_token_ci(inspect_style, "'none'"):
+            if _uses_nonce_or_strict(inspect_style):
+                use_nonce = True
+                idx, tokens = _ensure_directive(style_target)
+                tokens = _strip_none_source(tokens)
+                nonce_tok = f"'nonce-{nonce}'"
+                if not _has_token_ci(tokens, nonce_tok):
+                    tokens.append(nonce_tok)
+                if not _has_token_ci(tokens, "'self'"):
+                    tokens.append("'self'")
+                directives[idx] = (style_target, tokens)
+            elif not _has_token_ci(inspect_style, "'self'") or _has_token_ci(inspect_style, "'none'"):
                 idx, tokens = _ensure_directive(style_target)
                 tokens = _strip_none_source(tokens)
                 if not _has_token_ci(tokens, "'self'"):
@@ -225,7 +235,7 @@ class HtmlInjector:
             preblocked_attr = f' data-zn-preblocked="{encoded_urls}"'
 
         snippet = (
-            f'<link rel="stylesheet" href="{esc_prefix}/agent.css" data-zn-agent="1">'
+            f'<link rel="stylesheet" href="{esc_prefix}/agent.css" data-zn-agent="1"{nonce_attr}>'
             f'<script src="{esc_prefix}/agent.js" defer data-zn-agent="1" '
             f'data-zn-prefix="{esc_prefix}" data-zn-token="{esc_token}"{nonce_attr}{preblocked_attr}></script>'
         )
