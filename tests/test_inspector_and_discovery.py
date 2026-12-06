@@ -717,7 +717,7 @@ def test_v031_pipeline_compact_gadget_mask_opacity_and_clear_on_allow(tmp_env) -
     assert dec1[0].verdict == "BLOCK"
     objs = container.scene_hub.snapshot().objects
     assert len(objs) == 1
-    assert objs[0].h <= 56  # Compact strip, NOT 900px full-window cover
+    assert objs[0].h >= 800 and objs[0].x > 100  # Full right-hand ТГК pane, left sidebar stays clickable
     assert abs(objs[0].opacity - 0.37) < 1e-4
 
     obs_allow = Observation(
@@ -731,6 +731,20 @@ def test_v031_pipeline_compact_gadget_mask_opacity_and_clear_on_allow(tmp_env) -
     dec2 = asyncio.run(container.pipeline.classify_batch([obs_allow]))
     assert dec2[0].verdict == "ALLOW"
     assert len(container.scene_hub.snapshot().objects) == 0
+
+    # Browser / other interactive apps still use compact top warning strip instead of covering whole screen
+    obs_browser = Observation(
+        id="win_9992",
+        source="uia",
+        app_or_domain="browser.exe",
+        title="Инфоцыганство: обзор",
+        hwnd=9992,
+        bbox=BBox(x=100, y=50, w=800, h=900),
+    )
+    dec_br = asyncio.run(container.pipeline.classify_batch([obs_browser]))
+    assert dec_br[0].verdict == "BLOCK"
+    objs_br = container.scene_hub.snapshot().objects
+    assert len(objs_br) == 1 and objs_br[0].h <= 56
 
 
 def test_v031_inspector_chain_synthesizes_resizable_levels_from_giant_pane() -> None:
@@ -767,7 +781,7 @@ def test_v032_ten_x_darkening_and_photo_mask_renderer() -> None:
     strip_dark = render_glass_border_strip_bgra(120, 5, edge="top", theme="newyear_glass", filter_mode="focus", agent_mode="sleep", darkness=1.0)
     assert _mean_rgb_luminance(strip_bright) / max(0.01, _mean_rgb_luminance(strip_dark)) >= 8.5
 
-    # 3. Encode -> decode PNG -> render_photo_mask_bgra with 10x darkening
+    # 3. Encode -> decode PNG -> render_photo_mask_bgra stays bright & supports alpha=0
     src_px = bytes([80, 160, 240, 255] * (40 * 30))
     png = encode_bgra_to_png(40, 30, src_px)
     decoded = decode_png_to_bgra(png)
@@ -779,7 +793,10 @@ def test_v032_ten_x_darkening_and_photo_mask_renderer() -> None:
     photo_dark = render_photo_mask_bgra(80, 50, dw, dh, d_bgra, alpha=200, darkness=1.0)
     assert len(photo_bright) == 80 * 50 * 4
     assert len(photo_dark) == 80 * 50 * 4
-    assert _mean_rgb_luminance(photo_bright) / max(0.01, _mean_rgb_luminance(photo_dark)) >= 8.5
+    assert _mean_rgb_luminance(photo_dark) / max(0.01, _mean_rgb_luminance(photo_bright)) >= 0.85
+
+    assert render_photo_mask_bgra(80, 50, dw, dh, d_bgra, alpha=0, darkness=0.5) == b"\x00" * (80 * 50 * 4)
+    assert make_frosted_glass_mask_bgra(80, 50, alpha=0, darkness=0.5) == b"\x00" * (80 * 50 * 4)
 
 
 def test_v032_mask_darkness_config_and_mask_image_api(tmp_env) -> None:
@@ -831,3 +848,21 @@ def test_v032_mask_darkness_config_and_mask_image_api(tmp_env) -> None:
         assert r_del.status_code == 200 and r_del.json()["removed"] is True
         r_get2 = client.get("/api/windows/mask-image", headers=headers)
         assert r_get2.status_code == 200 and r_get2.json()["exists"] is False
+
+
+def test_v033_zero_opacity_and_fast_agent_tabs(tmp_env) -> None:
+    app = create_app(env=tmp_env, secret_backend=InMemorySecretBackend())
+    headers = {"X-ZeroNoise-Token": tmp_env.api_token}
+    with TestClient(app) as client:
+        r0 = client.put("/api/windows/config", headers=headers, json={"mask_opacity": 0.0})
+        assert r0.status_code == 200
+        assert abs(float(r0.json()["mask_opacity"])) < 1e-6
+
+    from pathlib import Path
+
+    agent_js = (Path(__file__).resolve().parents[1] / "zeronoise" / "adapters" / "network" / "assets" / "agent.js").read_text(
+        encoding="utf-8"
+    )
+    assert "DEBOUNCE_MS = 220" in agent_js
+    assert "pushState" in agent_js
+    assert "collectTabChips" in agent_js

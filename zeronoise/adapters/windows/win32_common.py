@@ -85,6 +85,7 @@ DWMWA_CLOAKED = 14
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 
 EVENT_SYSTEM_FOREGROUND = 0x0003
+EVENT_SYSTEM_SCROLLINGEND = 0x0013
 EVENT_SYSTEM_MINIMIZESTART = 0x0016
 EVENT_SYSTEM_MINIMIZEEND = 0x0017
 EVENT_OBJECT_DESTROY = 0x8001
@@ -925,7 +926,9 @@ def make_frosted_glass_mask_bgra(
     """Creates a translucent or darkened frosted glass mask with adjustable darkness (up to 10x)."""
     w = max(20, int(w))
     h = max(18, int(h))
-    a = max(25, min(255, int(alpha)))
+    a = max(0, min(255, int(alpha)))
+    if a == 0:
+        return b"\x00" * (w * h * 4)
     d = max(0.0, min(1.0, float(darkness)))
     lum = max(0.10, 1.0 - 0.90 * d)
     dim_fill = (
@@ -1160,12 +1163,14 @@ def render_photo_mask_bgra(
     """Renders an aspect-fill cropped photo mask in premultiplied BGRA with up to 10x darkening."""
     w = max(20, int(w))
     h = max(18, int(h))
+    a = max(0, min(255, int(alpha)))
+    if a == 0:
+        return b"\x00" * (w * h * 4)
     if src_w < 1 or src_h < 1 or len(src_bgra) < src_w * src_h * 4:
-        return make_frosted_glass_mask_bgra(w, h, alpha=alpha, border_rgb=border_rgb, label=label, darkness=darkness)
+        return make_frosted_glass_mask_bgra(w, h, alpha=a, border_rgb=border_rgb, label=label, darkness=darkness)
 
-    a = max(25, min(255, int(alpha)))
     d = max(0.0, min(1.0, float(darkness)))
-    lum = max(0.10, 1.0 - 0.90 * d)
+    border_lum = max(0.10, 1.0 - 0.90 * d)
 
     scale = max(w / float(src_w), h / float(src_h))
     crop_w = min(float(src_w), w / scale)
@@ -1187,18 +1192,19 @@ def render_photo_mask_bgra(
             do = row_dst_off + dx * 4
             buf[do : do + 4] = src_mv[so : so + 4]
 
-    scale_f = (a / 255.0) * lum
+    # Keep custom photo at natural brightness (never darkened by mask_darkness; alpha still scales opacity cleanly)
+    scale_f = a / 255.0
     lut = bytes(min(255, int(round(v * scale_f))) for v in range(256))
     buf[0::4] = bytes(buf[0::4]).translate(lut)
     buf[1::4] = bytes(buf[1::4]).translate(lut)
     buf[2::4] = bytes(buf[2::4]).translate(lut)
     buf[3::4] = bytes([a]) * (w * h)
 
-    # 1px darkened border
-    br = int(round(border_rgb[0] * lum))
-    bg = int(round(border_rgb[1] * lum))
-    bb = int(round(border_rgb[2] * lum))
-    ba = max(a, min(255, int(round(220 * max(0.25, lum)))))
+    # 1px darkened border frame
+    br = int(round(border_rgb[0] * border_lum))
+    bg = int(round(border_rgb[1] * border_lum))
+    bb = int(round(border_rgb[2] * border_lum))
+    ba = max(a, min(255, int(round(220 * max(0.25, border_lum)))))
     b_px = bytes(((bb * ba) // 255, (bg * ba) // 255, (br * ba) // 255, ba))
     buf[0 : w * 4] = b_px * w
     buf[(h - 1) * w * 4 : h * w * 4] = b_px * w
@@ -1207,7 +1213,7 @@ def render_photo_mask_bgra(
         buf[ro : ro + 4] = b_px
         buf[ro + (w - 1) * 4 : ro + w * 4] = b_px
 
-    _composite_mask_label(buf, w, h, label, lum=lum, dark_pill=True)
+    _composite_mask_label(buf, w, h, label, lum=1.0, dark_pill=True)
     return bytes(buf)
 
 

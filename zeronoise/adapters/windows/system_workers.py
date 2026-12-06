@@ -1001,6 +1001,7 @@ class WindowsSensorWorker:
         self._wake_event = threading.Event()
         self._last_hwnd: int = 0
         self._last_scan_ts: float = 0.0
+        self._last_classified: tuple[int, str, float] = (0, "", 0.0)
         self._last_dhash_by_hwnd: dict[int, int] = {}
 
     def stop(self) -> None:
@@ -1029,7 +1030,7 @@ class WindowsSensorWorker:
             while not self._stop.is_set():
                 if deadline is not None and time.monotonic() >= deadline:
                     break
-                wait_sec = 15.0
+                wait_sec = 0.8
                 if deadline is not None:
                     wait_sec = max(0.05, min(wait_sec, deadline - time.monotonic()))
                 self._wake_event.wait(timeout=wait_sec)
@@ -1077,19 +1078,23 @@ class WindowsSensorWorker:
             )
             text = (summary or {}).get("uia_name") or ctx.title
             if text:
+                prev_hwnd, prev_txt, prev_ts = self._last_classified
+                if prev_hwnd == ctx.hwnd and prev_txt == text and (now - prev_ts) < 3.0:
+                    return
+                self._last_classified = (ctx.hwnd, text, now)
+                obs_item = {
+                    "id": f"win_{ctx.hwnd}",
+                    "source": "uia",
+                    "app_or_domain": ctx.process_name,
+                    "title": text[:280],
+                    "hwnd": ctx.hwnd,
+                    "bbox": ctx.bbox.__dict__ if ctx.bbox else None,
+                }
                 try:
-                    self.client.classify_fast(
-                        [
-                            {
-                                "id": f"win_{ctx.hwnd}",
-                                "source": "uia",
-                                "app_or_domain": ctx.process_name,
-                                "title": text[:280],
-                                "hwnd": ctx.hwnd,
-                                "bbox": ctx.bbox.__dict__ if ctx.bbox else None,
-                            }
-                        ]
-                    )
+                    if ctx.process_name.strip().lower() == "telegram.exe":
+                        self.client.post("/api/classify", {"items": [obs_item], "force_cloud": True})
+                    else:
+                        self.client.classify_fast([obs_item])
                 except Exception:
                     pass
                 return

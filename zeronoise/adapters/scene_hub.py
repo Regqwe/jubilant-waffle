@@ -112,7 +112,7 @@ class InMemorySceneHub:
                 body=spec.body[:300],
                 color=spec.color,
                 accent=spec.accent,
-                opacity=max(0.15, min(1.0, float(spec.opacity))),
+                opacity=max(0.0, min(1.0, float(spec.opacity))),
                 click_through=bool(spec.click_through),
                 ttl_sec=max(0.0, float(spec.ttl_sec)),
             )

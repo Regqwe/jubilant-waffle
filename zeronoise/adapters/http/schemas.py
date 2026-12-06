@@ -234,7 +234,7 @@ class WindowsConfigPatchDTO(BaseModel):
     notifications_mode: Literal["off", "reactive", "quiet_gateway"] | None = None
     notifications_critical_apps: list[str] | None = None
     overlay_hotkey: str | None = None
-    mask_opacity: float | None = Field(default=None, ge=0.15, le=1.0)
+    mask_opacity: float | None = Field(default=None, ge=0.0, le=1.0)
     mask_darkness: float | None = Field(default=None, ge=0.0, le=1.0)
     mask_image_enabled: bool | None = None
     mask_image_name: str | None = None

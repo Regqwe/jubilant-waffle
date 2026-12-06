@@ -303,7 +303,7 @@ class WindowsConfig(BaseModel):
     notifications_mode: NotificationMode
     notifications_critical_apps: list[str]
     overlay_hotkey: str
-    mask_opacity: float = Field(ge=0.15, le=1.0)
+    mask_opacity: float = Field(ge=0.0, le=1.0)
     mask_darkness: float = Field(ge=0.0, le=1.0)
     mask_image_enabled: bool
     mask_image_name: str

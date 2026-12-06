@@ -130,9 +130,9 @@
       "steam.exe",
       "steamwebhelper.exe"
     ],
-    "uia_scan_interval_ms": 1500,
+    "uia_scan_interval_ms": 300,
     "dhash_hamming_threshold": 6,
-    "event_debounce_ms": 1500,
+    "event_debounce_ms": 250,
     "ocr_enabled": true,
     "vision_fallback_enabled": false,
     "notifications_mode": "reactive",
@@ -234,7 +234,7 @@
   "budget": {
     "daily_budget_usd": 0.08,
     "max_vision_crops_per_day": 60,
-    "min_live_dom_batch_size": 15,
+    "min_live_dom_batch_size": 4,
     "min_heartbeat_batch_size": 20,
     "heartbeat_max_wait_sec": 1800,
     "max_heartbeat_context_tokens": 2000,

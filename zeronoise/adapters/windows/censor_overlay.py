@@ -18,6 +18,7 @@ from zeronoise.adapters.windows.win32_common import (
     EVENT_OBJECT_NAMECHANGE,
     EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_SCROLLINGEND,
     HTTRANSPARENT,
     MSG,
     SW_HIDE,
@@ -90,11 +91,13 @@ class LightCensorOverlayRenderer:
             base_op = float(obj["explicit_opacity"])
         else:
             base_op = float(self._mask_opacity)
-        base_op = max(0.15, min(1.0, base_op))
+        base_op = max(0.0, min(1.0, base_op))
+        if base_op <= 0.001:
+            return 0
         if self._censorship_mode == "soft_blur":
-            scaled = max(0.12, min(0.85, base_op * 0.65))
+            scaled = max(0.0, min(0.85, base_op * 0.65))
         elif self._censorship_mode == "focus_full":
-            scaled = max(0.22, min(1.0, base_op * 1.20))
+            scaled = max(0.0, min(1.0, base_op * 1.20))
         else:
             scaled = base_op
         return int(round(scaled * 255.0))
@@ -256,19 +259,15 @@ class LightCensorOverlayRenderer:
     def _scan_messages_once(self) -> None:
         with self._lock:
             region_rules = list(self._region_rules)
+            active_objects = dict(self._objects)
             filter_mode = self._filter_mode
             censorship_mode = self._censorship_mode
-            base_opacity = self._mask_opacity
             policy_kws = list(self._blocked_keywords)
             has_global_abstract = bool(self._custom_prompt or self._blocked_categories)
+            custom_prompt = self._custom_prompt
             client = self._client
 
-        msg_rules = [
-            e
-            for e in region_rules
-            if isinstance(e.get("rule"), dict) and str(e["rule"].get("scope") or "region") == "messages"
-        ]
-        if not msg_rules or filter_mode == "paused" or censorship_mode == "off":
+        if filter_mode == "paused" or censorship_mode == "off":
             with self._lock:
                 if self._message_masks:
                     self._message_masks = {}
@@ -283,8 +282,86 @@ class LightCensorOverlayRenderer:
 
         proc_low = (fg.process_name or "").lower()
         title_low = (fg.title or "").lower()
-        matching = [e for e in msg_rules if self._match_foreground_rule(proc_low, title_low, e["rule"])]
-        if not matching:
+
+        scan_targets: list[dict[str, Any]] = []
+        has_right_msg_rule = False
+        for e in region_rules:
+            rule = e.get("rule") if isinstance(e.get("rule"), dict) else None
+            if not rule or str(rule.get("scope") or "region") != "messages":
+                continue
+            if not self._match_foreground_rule(proc_low, title_low, rule):
+                continue
+            rx_val = float(rule["rx"])
+            rw_val = float(rule["rw"])
+            if rx_val >= 0.25 and rw_val >= 0.45:
+                has_right_msg_rule = True
+            scan_targets.append(
+                {
+                    "rid": str(e.get("id", "0")),
+                    "rx": rx_val,
+                    "ry": float(rule["ry"]),
+                    "rw": rw_val,
+                    "rh": float(rule["rh"]),
+                    "keywords": [str(k).strip().lower() for k in (rule.get("keywords") or []) if str(k).strip()],
+                    "abstract_prompt": str(rule.get("abstract_prompt") or "").strip(),
+                    "explicit_op": float(rule["opacity"]) if rule.get("opacity") is not None else None,
+                }
+            )
+
+        # Automatic Telegram Sidebar/Search + other chat messages filtering
+        if proc_low == "telegram.exe":
+            tg_kws: list[str] = []
+            seen_tg: set[str] = set()
+            for kw in policy_kws:
+                clean = str(kw).strip().lower()
+                if clean and clean not in seen_tg:
+                    seen_tg.add(clean)
+                    tg_kws.append(clean)
+            for e in region_rules:
+                r = e.get("rule") if isinstance(e.get("rule"), dict) else None
+                if not r or str(r.get("process") or "").lower() != "telegram.exe":
+                    continue
+                t_sub = str(r.get("title_contains") or "").strip().lower()
+                if t_sub and t_sub not in seen_tg:
+                    seen_tg.add(t_sub)
+                    tg_kws.append(t_sub)
+                for kw in r.get("keywords") or []:
+                    clean = str(kw).strip().lower()
+                    if clean and clean not in seen_tg:
+                        seen_tg.add(clean)
+                        tg_kws.append(clean)
+
+            if tg_kws or has_global_abstract:
+                scan_targets.append(
+                    {
+                        "rid": "tg_search",
+                        "rx": 0.0,
+                        "ry": 0.04,
+                        "rw": 0.36 if fg.bbox.w >= 680 else 0.98,
+                        "rh": 0.95,
+                        "keywords": tg_kws,
+                        "abstract_prompt": custom_prompt,
+                        "explicit_op": None,
+                    }
+                )
+                has_full_channel_mask = any(
+                    int(o.get("target_hwnd") or 0) == fg.hwnd for o in active_objects.values()
+                )
+                if not has_right_msg_rule and not has_full_channel_mask and fg.bbox.w >= 540:
+                    scan_targets.append(
+                        {
+                            "rid": "tg_feed",
+                            "rx": 0.35,
+                            "ry": 0.08,
+                            "rw": 0.64,
+                            "rh": 0.86,
+                            "keywords": tg_kws,
+                            "abstract_prompt": custom_prompt,
+                            "explicit_op": None,
+                        }
+                    )
+
+        if not scan_targets:
             with self._lock:
                 if self._message_masks:
                     self._message_masks = {}
@@ -294,17 +371,17 @@ class LightCensorOverlayRenderer:
         new_masks: dict[str, dict[str, Any]] = {}
         now = time.monotonic()
 
-        for entry in matching:
-            rid = str(entry.get("id", "0"))
-            rule = entry["rule"]
-            cx = fg.bbox.x + int(float(rule["rx"]) * fg.bbox.w)
-            cy = fg.bbox.y + int(float(rule["ry"]) * fg.bbox.h)
-            cw = max(40, int(float(rule["rw"]) * fg.bbox.w))
-            ch = max(30, int(float(rule["rh"]) * fg.bbox.h))
-            rule_kws = [str(k).strip().lower() for k in (rule.get("keywords") or []) if str(k).strip()]
-            combined_kws = rule_kws + [k.lower() for k in policy_kws if k]
-            use_abstract = bool(rule.get("abstract_prompt") or has_global_abstract)
-            explicit_op = float(rule["opacity"]) if rule.get("opacity") is not None else None
+        for target in scan_targets:
+            rid = target["rid"]
+            cx = fg.bbox.x + int(target["rx"] * fg.bbox.w)
+            cy = fg.bbox.y + int(target["ry"] * fg.bbox.h)
+            cw = max(40, int(target["rw"] * fg.bbox.w))
+            ch = max(30, int(target["rh"] * fg.bbox.h))
+            rule_kws = list(target["keywords"])
+            combined_kws = rule_kws + [k.lower() for k in policy_kws if k and k.lower() not in rule_kws]
+            abs_prompt = str(target["abstract_prompt"] or "")
+            use_abstract = bool(abs_prompt or has_global_abstract)
+            explicit_op = target["explicit_op"]
 
             items = UiaComReader.read_visible_messages_in_rect(fg.hwnd, (cx, cy, cw, ch))
             if not items:
@@ -338,7 +415,7 @@ class LightCensorOverlayRenderer:
                     continue
 
                 if use_abstract and client is not None:
-                    thash = hashlib.sha256(f"{rule.get('abstract_prompt', '')}|{txt}".encode("utf-8")).hexdigest()[:16]
+                    thash = hashlib.sha256(f"{abs_prompt}|{txt}".encode("utf-8")).hexdigest()[:16]
                     cached = self._msg_verdict_cache.get((rid, thash))
                     if cached is not None and (now - cached[2]) < 300.0:
                         if cached[0] == "BLOCK":
@@ -370,7 +447,7 @@ class LightCensorOverlayRenderer:
                         "source": "uia",
                         "app_or_domain": fg.process_name or "desktop",
                         "title": txt[:300],
-                        "snippet": str(rule.get("abstract_prompt") or txt[300:600]),
+                        "snippet": str(abs_prompt or txt[300:600]),
                     }
                     for i, (_th, txt, _it) in enumerate(batch)
                 ]
@@ -420,7 +497,7 @@ class LightCensorOverlayRenderer:
                 self._scan_messages_once()
             except Exception:
                 pass
-            self._scan_wake.wait(timeout=0.45)
+            self._scan_wake.wait(timeout=0.15)
             self._scan_wake.clear()
 
     def _sync_windows(self) -> None:
@@ -454,7 +531,7 @@ class LightCensorOverlayRenderer:
                 self._hwnds[oid] = hwnd
 
             target_hwnd = int(obj.get("target_hwnd", 0))
-            if mode == "off" or filter_mode == "paused":
+            if mode == "off" or filter_mode == "paused" or self._effective_alpha(obj) <= 0:
                 USER32.ShowWindow(wintypes.HWND(hwnd), SW_HIDE)
                 continue
 
@@ -488,7 +565,7 @@ class LightCensorOverlayRenderer:
                     self._custom_prompt = str(pol.get("custom_prompt") or "")
                 win = payload.get("windows") if isinstance(payload.get("windows"), dict) else {}
                 if win.get("mask_opacity") is not None:
-                    self._mask_opacity = max(0.15, min(1.0, float(win["mask_opacity"])))
+                    self._mask_opacity = max(0.0, min(1.0, float(win["mask_opacity"])))
                 if win.get("mask_darkness") is not None:
                     self._mask_darkness = max(0.0, min(1.0, float(win["mask_darkness"])))
                 if "mask_image_enabled" in win:
@@ -516,7 +593,7 @@ class LightCensorOverlayRenderer:
             elif etype == "config.updated" and payload.get("section") == "windows":
                 cfg = payload.get("config") if isinstance(payload.get("config"), dict) else {}
                 if cfg.get("mask_opacity") is not None:
-                    self._mask_opacity = max(0.15, min(1.0, float(cfg["mask_opacity"])))
+                    self._mask_opacity = max(0.0, min(1.0, float(cfg["mask_opacity"])))
                 if cfg.get("mask_darkness") is not None:
                     self._mask_darkness = max(0.0, min(1.0, float(cfg["mask_darkness"])))
                 if "mask_image_enabled" in cfg:
@@ -539,6 +616,7 @@ class LightCensorOverlayRenderer:
     def _on_win_event(self, ev: int, hwnd: int) -> None:
         if ev in {
             EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_SCROLLINGEND,
             EVENT_SYSTEM_MINIMIZESTART,
             EVENT_OBJECT_LOCATIONCHANGE,
             EVENT_OBJECT_NAMECHANGE,
@@ -548,7 +626,7 @@ class LightCensorOverlayRenderer:
                 with self._lock:
                     self._active_hwnd = hwnd
                 self._scan_wake.set()
-            elif ev == EVENT_OBJECT_LOCATIONCHANGE or ev == EVENT_OBJECT_NAMECHANGE:
+            elif ev in {EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_SCROLLINGEND}:
                 self._scan_wake.set()
             self._dirty.set()
 
@@ -637,7 +715,7 @@ class LightCensorOverlayRenderer:
                         break
                     USER32.TranslateMessage(ctypes.byref(msg))
                     USER32.DispatchMessageW(ctypes.byref(msg))
-                time.sleep(0.025)
+                time.sleep(0.015)
         except KeyboardInterrupt:
             pass
         finally:

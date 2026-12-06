@@ -1,3 +1,3 @@
 """ZeroNoise v2 layered modular core."""
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"

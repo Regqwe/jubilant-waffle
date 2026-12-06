@@ -909,7 +909,8 @@ class RuleDiscoveryService:
                 '`"scope":"messages"`, `"keywords":[...]` и `"abstract_prompt":"..."` — тогда сам гаджет остаётся прозрачным/рабочим, '
                 'а скрываются ТОЛЬКО подходящие сообщения внутри него! Ставь `"scope":"region"` только для статичных баннеров.\n'
                 '2) Для мессенджеров (telegram.exe, discord.exe и т.п.) оставляй `"title_contains":""`, если пользователь явно не просил ограничить одним каналом.\n'
-                "3) В поле `value` для `blocked_window_region` ОБЯЗАТЕЛЬНО передавай плоский JSON с ключами `process`, `rx`, `ry`, `rw`, `rh` "
+                "3) Для YouTube и веб-лент в браузере (chrome.exe, msedge.exe, browser.exe и т.п.) предпочитай `blocked_url_pattern`, `blocked_keyword` и категории шума (чтобы фильтровались только отдельные карточки и вкладки, без грубых прямоугольников поверх браузера).\n"
+                "4) В поле `value` для `blocked_window_region` ОБЯЗАТЕЛЬНО передавай плоский JSON с ключами `process`, `rx`, `ry`, `rw`, `rh` "
                 "(плюс `title_contains`, `label`, `scope`, `keywords`, `abstract_prompt`, опционально `sample_id`), например:\n"
                 '\'{"process":"telegram.exe","title_contains":"","rx":0.35,"ry":0.10,"rw":0.60,"rh":0.80,"label":"Лента чата","scope":"messages","keywords":["реклама","шок"],"abstract_prompt":"скрывать кликбейт, мемы и рекламу"}\'\n'
                 f"Защищённые домены (НИКОГДА не блокируй): {json.dumps(network_cfg.sni_bypass_hosts, ensure_ascii=False)}\n"

@@ -27,9 +27,9 @@ from zeronoise.core.ports import (
 )
 
 
-_INTERACTIVE_GADGET_PROCS: frozenset[str] = frozenset(
+_TELEGRAM_PROCS: frozenset[str] = frozenset({"telegram.exe"})
+_BROWSER_AND_OTHER_GADGET_PROCS: frozenset[str] = frozenset(
     {
-        "telegram.exe",
         "discord.exe",
         "whatsapp.exe",
         "slack.exe",
@@ -93,19 +93,32 @@ class DecisionPipeline:
                 base_op = float(self.config_control.get_windows().mask_opacity)
             except Exception:
                 base_op = 0.42
-        base_op = max(0.15, min(1.0, base_op))
+        base_op = max(0.0, min(1.0, base_op))
         if censorship_mode == "soft_blur":
-            opacity = max(0.12, min(0.85, base_op * 0.65))
+            opacity = max(0.0, min(0.85, base_op * 0.65))
         elif censorship_mode == "focus_full":
-            opacity = max(0.22, min(1.0, base_op * 1.20))
+            opacity = max(0.0, min(1.0, base_op * 1.20))
         else:
             opacity = base_op
 
         ox, oy, ow, oh = int(obs.bbox.x), int(obs.bbox.y), max(24, int(obs.bbox.w)), max(20, int(obs.bbox.h))
         proc_low = (obs.app_or_domain or "").strip().lower()
         is_whole_win_sensor = obs.id.startswith(("win_", "vis_"))
-        if is_whole_win_sensor and proc_low in _INTERACTIVE_GADGET_PROCS:
-            # Never blanket an entire messenger/browser gadget; render a compact top strip so chat/tabs stay usable
+        mask_title = f"Скрыто ZeroNoise · {category}"
+        if is_whole_win_sensor and proc_low in _TELEGRAM_PROCS:
+            # Mask the entire right-hand Telegram channel pane while keeping the left chat list clickable
+            if ow >= 680:
+                left_bar = int(ow * 0.34)
+                ox = ox + left_bar
+                oy = oy + 32
+                ow = max(180, ow - left_bar - 4)
+                oh = max(120, oh - 36)
+            else:
+                oy = oy + 34
+                oh = max(120, oh - 38)
+            mask_title = f"ТГК скрыт ZeroNoise · {category}"
+        elif is_whole_win_sensor and proc_low in _BROWSER_AND_OTHER_GADGET_PROCS:
+            # Keep browsers/other apps usable with a compact top strip
             strip_w = min(max(220, ow - 40), 520)
             strip_h = 42
             ox = ox + max(12, (ow - strip_w) // 2)
@@ -115,7 +128,7 @@ class DecisionPipeline:
 
         key = f"{obs.hwnd}:{obs.app_or_domain}:{ox}:{oy}:{ow}:{oh}"
         obj_id = f"mask_{hashlib.md5(key.encode('utf-8')).hexdigest()[:10]}"
-        ttl = 6.0 if is_whole_win_sensor else (0.0 if obs.hwnd > 0 else 12.0)
+        ttl = 5.0 if is_whole_win_sensor else (0.0 if obs.hwnd > 0 else 12.0)
         created = self.scene_hub.upsert(
             OverlaySpec(
                 id=obj_id,
@@ -125,7 +138,7 @@ class DecisionPipeline:
                 y=oy,
                 w=ow,
                 h=oh,
-                title=f"Скрыто ZeroNoise · {category}",
+                title=mask_title,
                 body=reason,
                 color="#0f172a",
                 accent="#38bdf8",
