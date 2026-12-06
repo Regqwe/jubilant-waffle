@@ -676,22 +676,42 @@ def crop_and_downscale_bgra(
     out_h = max(1, int(round(ch * scale)))
 
     if out_w == cw and out_h == ch:
-        rows = [
-            src_bgra[(yy * stride) + (x0 * 4) : (yy * stride) + (x1 * 4)]
-            for yy in range(y0, y1)
-        ]
-        return out_w, out_h, b"".join(rows)
+        if x0 == 0 and y0 == 0 and cw == src_w and ch == src_h and len(src_bgra) == src_w * src_h * 4:
+            return out_w, out_h, bytes(src_bgra)
+        src_mv = memoryview(src_bgra)
+        out = bytearray(out_w * out_h * 4)
+        out_mv = memoryview(out)
+        row_bytes = cw * 4
+        x_off = x0 * 4
+        for dy in range(ch):
+            src_off = (y0 + dy) * stride + x_off
+            dst_off = dy * row_bytes
+            out_mv[dst_off : dst_off + row_bytes] = src_mv[src_off : src_off + row_bytes]
+        out_mv.release()
+        src_mv.release()
+        return out_w, out_h, bytes(out)
 
     out = bytearray(out_w * out_h * 4)
-    for dy in range(out_h):
-        sy = min(y1 - 1, y0 + int((dy * ch) / out_h))
-        row_off = sy * stride
-        dst_row_off = dy * out_w * 4
-        for dx in range(out_w):
-            sx = min(x1 - 1, x0 + int((dx * cw) / out_w))
-            s_idx = row_off + sx * 4
-            d_idx = dst_row_off + dx * 4
-            out[d_idx : d_idx + 4] = src_bgra[s_idx : s_idx + 4]
+    sy_list = [min(y1 - 1, y0 + (dy * ch) // out_h) for dy in range(out_h)]
+    sx_list = [min(x1 - 1, x0 + (dx * cw) // out_w) for dx in range(out_w)]
+    if len(src_bgra) >= src_w * src_h * 4 and (len(src_bgra) & 3) == 0:
+        in_u32 = memoryview(src_bgra).cast("I")
+        out_u32 = memoryview(out).cast("I")
+        for dy, sy in enumerate(sy_list):
+            row_px = sy * src_w
+            dst_off = dy * out_w
+            for dx, sx in enumerate(sx_list):
+                out_u32[dst_off + dx] = in_u32[row_px + sx]
+        out_u32.release()
+        in_u32.release()
+    else:
+        for dy, sy in enumerate(sy_list):
+            row_off = sy * stride
+            dst_row_off = dy * out_w * 4
+            for dx, sx in enumerate(sx_list):
+                s_idx = row_off + sx * 4
+                d_idx = dst_row_off + dx * 4
+                out[d_idx : d_idx + 4] = src_bgra[s_idx : s_idx + 4]
     return out_w, out_h, bytes(out)
 
 
@@ -1291,25 +1311,31 @@ def update_layered_window_bgra(hwnd: int, x: int, y: int, w: int, h: int, bgra_b
 
 
 def encode_bgra_to_png(w: int, h: int, bgra_bytes: bytes) -> bytes:
-    """Encodes raw top-down BGRA bytes to PNG using stdlib zlib (zero Pillow dependency)."""
-    rows: list[bytes] = []
+    """Encodes raw top-down BGRA bytes to PNG using stdlib zlib with fast slice swizzling."""
     stride = w * 4
+    total = h * stride
+    src = memoryview(bgra_bytes)[:total]
+    rgba_flat = bytearray(total)
+    rgba_flat[0::4] = src[2::4]
+    rgba_flat[1::4] = src[1::4]
+    rgba_flat[2::4] = src[0::4]
+    rgba_flat[3::4] = b"\xff" * (w * h)
+    src.release()
+
+    dst_stride = stride + 1
+    raw_buf = bytearray(h * dst_stride)
+    flat_mv = memoryview(rgba_flat)
     for y in range(h):
-        row = bgra_bytes[y * stride : (y + 1) * stride]
-        rgba = bytearray(stride + 1)
-        rgba[0] = 0
-        for i in range(0, stride, 4):
-            rgba[i + 1] = row[i + 2]
-            rgba[i + 2] = row[i + 1]
-            rgba[i + 3] = row[i]
-            rgba[i + 4] = 255
-        rows.append(bytes(rgba))
+        dst_off = y * dst_stride
+        src_off = y * stride
+        raw_buf[dst_off + 1 : dst_off + dst_stride] = flat_mv[src_off : src_off + stride]
+    flat_mv.release()
 
     def _chunk(ctype: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
 
     ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
-    idat = zlib.compress(b"".join(rows), level=4)
+    idat = zlib.compress(raw_buf, level=4)
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 

@@ -7,7 +7,7 @@ import hashlib
 import json
 import re
 import time
-from typing import Any, Literal
+from typing import Any, Iterable, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 
@@ -23,6 +23,28 @@ RuleKind = Literal[
     "blocked_keyword",
     "blocked_window_region",
 ]
+VALID_RULE_KINDS: frozenset[str] = frozenset(
+    {
+        "hard_block_domain",
+        "blocked_domain",
+        "allowed_domain",
+        "blocked_url_pattern",
+        "blocked_keyword",
+        "blocked_window_region",
+    }
+)
+
+
+def merge_unique(base: Iterable[str], extra: Iterable[str]) -> list[str]:
+    """Appends non-empty strings from extra to base using case-insensitive deduplication."""
+    out = list(base)
+    seen = {str(x or "").strip().lower() for x in out if str(x or "").strip()}
+    for item in extra:
+        clean = str(item or "").strip()
+        if clean and clean.lower() not in seen:
+            seen.add(clean.lower())
+            out.append(clean)
+    return out
 
 TRACKING_QUERY_PARAMS = frozenset(
     {
@@ -734,6 +756,18 @@ def format_window_region_rule(
     if parsed is None:
         raise ValueError("Invalid blocked_window_region specification: process is required")
     return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+
+
+def extract_enabled_window_region_rules(rules: Iterable[RuleEntry]) -> list[dict[str, Any]]:
+    """Filters enabled blocked_window_region entries and parses their normalized JSON payloads."""
+    out: list[dict[str, Any]] = []
+    for rule in rules:
+        if not rule.enabled or rule.kind != "blocked_window_region":
+            continue
+        parsed = parse_window_region_rule(rule.value)
+        if parsed is not None:
+            out.append({"id": int(rule.id), "rule": parsed, "reason": rule.reason})
+    return out
 
 
 def describe_rule_human(kind: str, value: str, reason: str = "") -> dict[str, Any]:

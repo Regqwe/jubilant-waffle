@@ -1,28 +1,27 @@
-"""Composition root wiring ConfigManager, SQLite, CoreDataHub, BudgetGuard, FalsePositiveAudit, MCP Server, and OpenClaw agent."""
+"""Composition root wiring configuration, YAML prompts, DPAPI secrets, SQLite, ModelRouter, PipelineOrchestrator, and services."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import sys
-from typing import Callable
+from typing import Any, Callable
 
-from fastapi import FastAPI
-
-from zeronoise.adapters.agent_memory import MarkdownAgentMemory
 from zeronoise.adapters.dpapi_secrets import BaseSecretBackend, SecretManager, WindowsDpapiBackend
-from zeronoise.adapters.engines.base import EngineRegistry
-from zeronoise.adapters.engines.google import GoogleGeminiEngine
-from zeronoise.adapters.engines.openai_compat import OpenAICompatEngine
-from zeronoise.adapters.http.app import build_fastapi_app
-from zeronoise.adapters.network.proxy import InProcessNetworkController
-from zeronoise.adapters.network.windows_env import WindowsCaManager, WindowsSystemProxyManager
-from zeronoise.adapters.scene_hub import (
-    CoreDataHub,
-    InMemorySceneHub,
-    LiveLogHub,
-    attach_hub_event_log_bridge,
-    attach_python_log_handler,
+from zeronoise.adapters.models import (
+    BaseDecisionModel,
+    BaseEmbeddingModel,
+    BaseLLMModel,
+    BaseOCRModel,
+    GeminiEmbeddingModel,
+    GeminiLLMModel,
+    LLMDecisionModel,
+    ModelRouter,
+    OpenAICompatEmbeddingModel,
+    OpenAICompatLLMModel,
+    VisionOCRModel,
 )
+from zeronoise.adapters.network.proxy import InProcessNetworkController
+from zeronoise.adapters.prompts import YamlPromptStore
+from zeronoise.adapters.scene_hub import CoreDataHub, InMemorySceneHub, LiveLogHub
 from zeronoise.adapters.sqlite_store import (
     SqliteBudgetLedgerRepo,
     SqliteDatabase,
@@ -34,18 +33,16 @@ from zeronoise.adapters.sqlite_store import (
     SqliteRuleStoreRepo,
     SqliteVectorStoreRepo,
 )
-from zeronoise.adapters.windows.system_workers import HkcuRegistryAdapter, WinRtNotificationAdapter
+from zeronoise.adapters.windows.system_workers import HkcuRegistryAdapter
 from zeronoise.config import ConfigManager, EnvOverrides
-from zeronoise.core.application.audit import FalsePositiveAuditService
 from zeronoise.core.application.budget import BudgetGuardService
-from zeronoise.core.application.discovery import RuleDiscoveryService
-from zeronoise.core.application.mcp_and_agent import ModeratorAgentService, ZeroNoiseMcpServer
 from zeronoise.core.application.memory import FeedbackService, SemanticMemoryService
-from zeronoise.core.application.pipeline import DecisionPipeline
+from zeronoise.core.application.orchestrator import PipelineOrchestrator
 from zeronoise.core.application.stages import (
-    AiProviderStage,
     CacheStage,
     FastRulesStage,
+    LLMClassifierStage,
+    OCRStage,
     SemanticMemoryStage,
 )
 from zeronoise.core.application.windows_services import (
@@ -53,14 +50,15 @@ from zeronoise.core.application.windows_services import (
     HygieneService,
     NotificationService,
 )
-from zeronoise.core.domain.models import HubEvent
-from zeronoise.core.ports import AiEngine, HkcuRegistryPort, NotificationListenerPort
-from zeronoise.runtime_paths import log_file_path
+from zeronoise.core.domain.models import HubEvent, extract_enabled_window_region_rules
+from zeronoise.core.ports import HkcuRegistryPort, NotificationListenerPort, PromptRegistryPort
+from zeronoise.runtime_paths import log_file_path, resource_path
 
 
 @dataclass
 class AppContainer:
     config_manager: ConfigManager
+    prompt_store: PromptRegistryPort
     secret_manager: SecretManager
     api_token: str
     db: SqliteDatabase
@@ -73,37 +71,86 @@ class AppContainer:
     hygiene_backup_repo: SqliteHygieneBackupRepo
     budget_ledger_repo: SqliteBudgetLedgerRepo
     budget_guard: BudgetGuardService
-    agent_memory: MarkdownAgentMemory
     data_hub: CoreDataHub
     log_hub: LiveLogHub
     network_controller: InProcessNetworkController
     policy_store: EffectivePolicyStore
     semantic_service: SemanticMemoryService
-    engines: EngineRegistry
+    model_router: ModelRouter
     scene_hub: InMemorySceneHub
-    pipeline: DecisionPipeline
+    orchestrator: PipelineOrchestrator
     feedback_service: FeedbackService
-    fp_audit_service: FalsePositiveAuditService
-    discovery_service: RuleDiscoveryService
     hygiene_service: HygieneService
     notification_service: NotificationService
     notification_listener: NotificationListenerPort | None
-    mcp_server: ZeroNoiseMcpServer
-    agent_service: ModeratorAgentService
     shutdown_callbacks: list[Callable[[], None]] = field(default_factory=list)
+    event_loop: Any = None
+
+    def build_state_snapshot(self) -> dict[str, Any]:
+        policy = self.policy_store.get_policy()
+        agent = self.config_manager.get_agent()
+        windows = self.config_manager.get_windows()
+        stats = self.event_repo.stats()
+        funnel = self.event_repo.layer_funnel_stats()
+        budget = self.budget_guard.snapshot().to_dict()
+        enabled_rules = self.rule_store.list_rules(enabled_only=True)
+        return self.data_hub.state_snapshot(
+            extra={
+                "policy": {
+                    "mode": policy.mode,
+                    "censorship_mode": policy.censorship_mode,
+                    "active_engine": policy.active_engine,
+                    "blocked_keywords": list(policy.domains.blocked_keywords),
+                    "blocked_categories": list(policy.blocked_categories),
+                    "custom_prompt": policy.custom_prompt,
+                },
+                "agent": agent.to_dict(),
+                "windows": {
+                    "notifications_mode": windows.notifications_mode,
+                    "uia_allowed_processes": windows.uia_allowed_processes,
+                    "mask_opacity": float(windows.mask_opacity),
+                    "mask_darkness": float(windows.mask_darkness),
+                    "mask_image_enabled": bool(windows.mask_image_enabled),
+                    "mask_image_name": windows.mask_image_name,
+                },
+                "stats": stats,
+                "funnel": funnel,
+                "budget": budget,
+                "models": self.model_router.list_models(),
+                "stages": self.orchestrator.stage_names(),
+                "rules_count": len(enabled_rules),
+                "window_region_rules": extract_enabled_window_region_rules(enabled_rules),
+                "scene_count": self.scene_hub.snapshot().count,
+            }
+        )
+
+
+def _resolve_prompts_store(cfg_mgr: ConfigManager, override: PromptRegistryPort | None) -> PromptRegistryPort:
+    if override is not None:
+        return override
+    candidate = cfg_mgr.env.config_dir / "prompts.yaml"
+    if candidate.exists():
+        return YamlPromptStore(candidate)
+    return YamlPromptStore(resource_path("config", "prompts.yaml"))
 
 
 def build_container(
     env: EnvOverrides | None = None,
     *,
     config_manager: ConfigManager | None = None,
-    engines_override: dict[str, AiEngine] | None = None,
+    prompt_store_override: PromptRegistryPort | None = None,
+    model_router_override: ModelRouter | None = None,
+    llm_overrides: dict[str, BaseLLMModel] | None = None,
+    embedding_overrides: dict[str, BaseEmbeddingModel] | None = None,
+    ocr_overrides: dict[str, BaseOCRModel] | None = None,
+    decision_overrides: dict[str, BaseDecisionModel] | None = None,
     secret_backend: BaseSecretBackend | None = None,
     registry_adapter: HkcuRegistryPort | None = None,
     notification_listener: NotificationListenerPort | None = None,
 ) -> AppContainer:
     cfg_mgr = config_manager or ConfigManager(env)
     active_env = cfg_mgr.env
+    prompt_store = _resolve_prompts_store(cfg_mgr, prompt_store_override)
 
     backend = secret_backend or WindowsDpapiBackend(cfg_mgr.data_dir)
     secret_manager = SecretManager(
@@ -123,28 +170,24 @@ def build_container(
     hygiene_backup_repo = SqliteHygieneBackupRepo(db)
     budget_ledger_repo = SqliteBudgetLedgerRepo(db)
 
-    agent_memory = MarkdownAgentMemory(cfg_mgr.agent_memory_dir)
-    agent_memory.ensure_initialized()
-
     data_hub = CoreDataHub()
-    log_hub = LiveLogHub(
-        data_hub=data_hub,
-        file_path=log_file_path("zeronoise", cfg_mgr.data_dir),
-    )
-    attach_python_log_handler(log_hub)
-    attach_hub_event_log_bridge(data_hub, log_hub)
+    log_hub = LiveLogHub(data_hub=data_hub, file_path=log_file_path("core", cfg_mgr.data_dir))
 
-    manage_sys_proxy = secret_backend is None
-    proxy_manager = WindowsSystemProxyManager(cfg_mgr.data_dir, enabled=manage_sys_proxy)
-    ca_manager = WindowsCaManager()
-    network_controller = InProcessNetworkController(
-        config_manager=cfg_mgr,
-        data_hub=data_hub,
-        log_hub=log_hub,
-        api_token=api_token,
-        proxy_manager=proxy_manager,
-        ca_manager=ca_manager,
-    )
+    def _on_hub_event(ev: HubEvent) -> None:
+        if ev.type == "decision.blocked":
+            cnt = int(ev.payload.get("blocked_count", 0))
+            if cnt > 0:
+                log_hub.emit("INFO", "filter", f"Заблокировано элементов: {cnt}")
+        elif ev.type == "inspector.sample_added":
+            proc = ev.payload.get("process_name", "")
+            label = ev.payload.get("uia_name") or ev.payload.get("window_title") or ""
+            log_hub.emit("INFO", "inspector", f"Выделен блок: {proc} — {str(label)[:80]}")
+        elif ev.type == "rules.updated":
+            log_hub.emit("INFO", "filter", "Правила блокировки обновлены")
+        elif ev.type == "budget.exhausted":
+            log_hub.emit("WARN", "ai", f"Budget Guard: {ev.payload.get('reason', 'лимит исчерпан')}")
+
+    data_hub.add_publish_observer(_on_hub_event)
 
     budget_guard = BudgetGuardService(
         config_control=cfg_mgr,
@@ -155,6 +198,12 @@ def build_container(
         config_control=cfg_mgr,
         rule_store=rule_store,
         data_hub=data_hub,
+    )
+    network_controller = InProcessNetworkController(
+        config_manager=cfg_mgr,
+        data_hub=data_hub,
+        log_hub=log_hub,
+        api_token=api_token,
     )
 
     policy = policy_store.get_policy()
@@ -168,43 +217,108 @@ def build_container(
         )
     )
 
-    if engines_override is not None:
-        engine_map = dict(engines_override)
-        for eng in engine_map.values():
-            if hasattr(eng, "budget_guard") and getattr(eng, "budget_guard", None) is None:
-                setattr(eng, "budget_guard", budget_guard)
+    if model_router_override is not None:
+        model_router = model_router_override
     else:
         google_profile = policy.engines.get("google")
         openai_profile = policy.engines.get("openai_compat")
-        engine_map = {
-            "google": GoogleGeminiEngine(
+        g_conc = google_profile.max_concurrency if google_profile else 4
+        o_conc = openai_profile.max_concurrency if openai_profile else 4
+
+        llms: dict[str, BaseLLMModel] = {
+            "google": GeminiLLMModel(
                 secret_manager=secret_manager,
                 budget_guard=budget_guard,
-                max_concurrency=google_profile.max_concurrency if google_profile else 4,
+                max_concurrency=g_conc,
             ),
-            "openai_compat": OpenAICompatEngine(
+            "openai_compat": OpenAICompatLLMModel(
                 base_url=runtime.openai_base_url,
                 secret_manager=secret_manager,
-                max_concurrency=openai_profile.max_concurrency if openai_profile else 4,
+                budget_guard=budget_guard,
+                max_concurrency=o_conc,
             ),
         }
+        if llm_overrides:
+            for k, m in llm_overrides.items():
+                if m.budget_guard is None:
+                    m.budget_guard = budget_guard
+                llms[k] = m
 
-    engine_registry = EngineRegistry(engine_map, secret_manager)
+        embeddings: dict[str, BaseEmbeddingModel] = {
+            "google": GeminiEmbeddingModel(
+                secret_manager=secret_manager,
+                budget_guard=budget_guard,
+                max_concurrency=g_conc,
+            ),
+            "openai_compat": OpenAICompatEmbeddingModel(
+                base_url=runtime.openai_base_url,
+                secret_manager=secret_manager,
+                budget_guard=budget_guard,
+                max_concurrency=o_conc,
+            ),
+        }
+        if embedding_overrides:
+            for k, m in embedding_overrides.items():
+                if m.budget_guard is None:
+                    m.budget_guard = budget_guard
+                embeddings[k] = m
+
+        def _active_provider() -> str:
+            return policy_store.get_policy().active_engine
+
+        def _default_vision_model() -> str:
+            prof = policy_store.get_policy().active_profile()
+            return prof.vision_model or prof.text_model
+
+        ocrs: dict[str, BaseOCRModel] = {
+            "vision_ocr": VisionOCRModel(
+                llm_resolver=lambda: model_router.get_llm(),
+                default_model_resolver=_default_vision_model,
+                prompt_store=prompt_store,
+                secret_manager=secret_manager,
+                budget_guard=budget_guard,
+            ),
+        }
+        if ocr_overrides:
+            ocrs.update(ocr_overrides)
+
+        decisions: dict[str, BaseDecisionModel] = {
+            "llm_decision": LLMDecisionModel(
+                generate_fn=lambda req: model_router.generate(req),
+                llm_configured_fn=lambda: model_router.is_configured("llm"),
+                active_provider_fn=_active_provider,
+                prompt_store=prompt_store,
+                secret_manager=secret_manager,
+                budget_guard=budget_guard,
+            ),
+        }
+        if decision_overrides:
+            decisions.update(decision_overrides)
+
+        model_router = ModelRouter(
+            llms=llms,
+            embeddings=embeddings,
+            ocrs=ocrs,
+            decisions=decisions,
+            secret_manager=secret_manager,
+            active_provider_fn=_active_provider,
+            log_fn=log_hub.emit,
+        )
 
     stages = [
         CacheStage(cache_repo),
         FastRulesStage(),
+        OCRStage(only_when_local=True),
         SemanticMemoryStage(semantic_service),
-        AiProviderStage(semantic_service=semantic_service, vector_store=vector_repo),
+        LLMClassifierStage(semantic_service=semantic_service, vector_store=vector_repo),
     ]
-    pipeline = DecisionPipeline(
+    orchestrator = PipelineOrchestrator(
         stages=stages,
         policy_store=policy_store,
         cache=cache_repo,
         event_log=event_repo,
-        engines=engine_registry,
+        model_router=model_router,
         scene_hub=scene_hub,
-        rule_store=rule_store,
         data_hub=data_hub,
         budget_guard=budget_guard,
         config_control=cfg_mgr,
@@ -213,37 +327,11 @@ def build_container(
         policy_store=policy_store,
         cache=cache_repo,
         semantic_service=semantic_service,
-        engines=engine_registry,
-    )
-    fp_audit_service = FalsePositiveAuditService(
-        policy_store=policy_store,
-        event_log=event_repo,
-        rule_store=rule_store,
-        cache=cache_repo,
-        feedback_service=feedback_service,
-        engines=engine_registry,
-        data_hub=data_hub,
-        budget_guard=budget_guard,
-    )
-    discovery_service = RuleDiscoveryService(
-        policy_store=policy_store,
-        config_control=cfg_mgr,
-        rule_store=rule_store,
-        inspection_store=inspection_repo,
-        event_log=event_repo,
-        cache=cache_repo,
-        agent_memory=agent_memory,
-        engines=engine_registry,
-        data_hub=data_hub,
-        budget_guard=budget_guard,
+        model_router=model_router,
     )
 
     reg: HkcuRegistryPort = registry_adapter or HkcuRegistryAdapter()
-    listener: NotificationListenerPort | None = (
-        notification_listener
-        if notification_listener is not None
-        else (WinRtNotificationAdapter() if sys.platform == "win32" else None)
-    )
+    listener: NotificationListenerPort | None = notification_listener
 
     hygiene_service = HygieneService(
         config_control=cfg_mgr,
@@ -253,40 +341,15 @@ def build_container(
     )
     notification_service = NotificationService(
         config_control=cfg_mgr,
-        pipeline=pipeline,
+        orchestrator=orchestrator,
         digest_store=digest_repo,
         listener=listener,
         data_hub=data_hub,
     )
-    mcp_server = ZeroNoiseMcpServer(
-        config_control=cfg_mgr,
-        effective_policy_store=policy_store,
-        rule_store=rule_store,
-        cache=cache_repo,
-        event_log=event_repo,
-        data_hub=data_hub,
-        scene_hub=scene_hub,
-        agent_memory=agent_memory,
-        hygiene_service=hygiene_service,
-        notification_service=notification_service,
-        digest_store=digest_repo,
-        feedback_service=feedback_service,
-        budget_guard=budget_guard,
-        fp_audit_service=fp_audit_service,
-        discovery_service=discovery_service,
-    )
-    agent_service = ModeratorAgentService(
-        mcp_server=mcp_server,
-        config_control=cfg_mgr,
-        rule_store=rule_store,
-        agent_memory=agent_memory,
-        engines=engine_registry,
-        data_hub=data_hub,
-        budget_guard=budget_guard,
-    )
 
     return AppContainer(
         config_manager=cfg_mgr,
+        prompt_store=prompt_store,
         secret_manager=secret_manager,
         api_token=api_token,
         db=db,
@@ -299,23 +362,18 @@ def build_container(
         hygiene_backup_repo=hygiene_backup_repo,
         budget_ledger_repo=budget_ledger_repo,
         budget_guard=budget_guard,
-        agent_memory=agent_memory,
         data_hub=data_hub,
         log_hub=log_hub,
         network_controller=network_controller,
         policy_store=policy_store,
         semantic_service=semantic_service,
-        engines=engine_registry,
+        model_router=model_router,
         scene_hub=scene_hub,
-        pipeline=pipeline,
+        orchestrator=orchestrator,
         feedback_service=feedback_service,
-        fp_audit_service=fp_audit_service,
-        discovery_service=discovery_service,
         hygiene_service=hygiene_service,
         notification_service=notification_service,
         notification_listener=listener,
-        mcp_server=mcp_server,
-        agent_service=agent_service,
     )
 
 
@@ -323,15 +381,27 @@ def create_app(
     env: EnvOverrides | None = None,
     *,
     config_manager: ConfigManager | None = None,
-    engines_override: dict[str, AiEngine] | None = None,
+    prompt_store_override: PromptRegistryPort | None = None,
+    model_router_override: ModelRouter | None = None,
+    llm_overrides: dict[str, BaseLLMModel] | None = None,
+    embedding_overrides: dict[str, BaseEmbeddingModel] | None = None,
+    ocr_overrides: dict[str, BaseOCRModel] | None = None,
+    decision_overrides: dict[str, BaseDecisionModel] | None = None,
     secret_backend: BaseSecretBackend | None = None,
     registry_adapter: HkcuRegistryPort | None = None,
     notification_listener: NotificationListenerPort | None = None,
-) -> FastAPI:
+) -> Any:
+    from zeronoise.adapters.http.app import build_fastapi_app
+
     container = build_container(
         env=env,
         config_manager=config_manager,
-        engines_override=engines_override,
+        prompt_store_override=prompt_store_override,
+        model_router_override=model_router_override,
+        llm_overrides=llm_overrides,
+        embedding_overrides=embedding_overrides,
+        ocr_overrides=ocr_overrides,
+        decision_overrides=decision_overrides,
         secret_backend=secret_backend,
         registry_adapter=registry_adapter,
         notification_listener=notification_listener,

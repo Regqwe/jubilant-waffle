@@ -87,10 +87,10 @@
 
           <div class="sub-card">
             <div class="row-between">
-              <label class="field-label" for="blockDescriptionInput">Что не должно появляться</label>
-              <label class="chk-row"><input id="chkAbstractEnabled" type="checkbox" checked /> Абстрактный ИИ-фильтр (по смыслу)</label>
+              <label class="field-label" for="blockDescriptionInput">Что не должно появляться (инструкция для ИИ)</label>
+              <button type="button" id="btnSaveAbstractPrompt" class="btn-sm primary">Сохранить инструкцию</button>
             </div>
-            <textarea id="blockDescriptionInput" rows="3" placeholder="Опишите конкретно или абстрактно: например, «скрывай политику, прогревы, кликбейтные новости, shorts и рекламы в Telegram, но оставь рабочие чаты и github.com»..."></textarea>
+            <textarea id="blockDescriptionInput" rows="3" placeholder="Опишите конкретно или абстрактно: например, «скрывай политику, прогревы, кликбейтные новости, shorts и рекламу в Telegram, но оставь рабочие чаты и github.com»..."></textarea>
 
             <div class="explore-bar">
               <button type="button" id="btnToggleExplore" class="btn-sm">Исследование</button>
@@ -100,25 +100,13 @@
             </div>
 
             <div id="samplesList" class="samples-grid"></div>
-
-            <div class="generate-bar">
-              <div class="btn-row">
-                <button type="button" id="btnPreviewPlan" class="btn-sm">Прочитать, что заблокируется</button>
-              </div>
-              <div class="btn-row">
-                <label class="chk-row"><input id="chkAutoApply" type="checkbox" checked /> Применять сразу</label>
-                <button type="button" id="btnGenerate" class="primary btn-generate">Сгенерировать</button>
-              </div>
-            </div>
-
-            <div id="planPreviewBox" class="plan-preview hidden"></div>
-            <div id="generateResultBox" class="result-banner hidden"></div>
+            <div id="policySaveResultBox" class="result-banner hidden"></div>
           </div>
 
           <div class="sub-card">
             <div class="row-between">
-              <strong>Проверить сообщение / фразу абстрактным фильтром</strong>
-              <span class="muted">Симуляция решения без блокировки экрана</span>
+              <strong>Проверить сообщение / фразу через пайплайн</strong>
+              <span class="muted">Симуляция решения без мутации политики и экрана</span>
             </div>
             <div class="form-row">
               <input id="abstractTestInput" placeholder="Вставьте пример сообщения или заголовка для проверки..." />
@@ -134,6 +122,20 @@
                 <span class="badge" id="rulesCountBadge">0</span>
               </div>
               <button type="button" id="btnClearAllRules" class="btn-sm danger">Очистить все</button>
+            </div>
+            <div class="form-row">
+              <select id="ruleKindSelect" class="compact-select" aria-label="Тип правила">
+                <option value="blocked_keyword">Ключевое слово</option>
+                <option value="blocked_domain">Домен (блок)</option>
+                <option value="hard_block_domain">Домен (жёсткий блок)</option>
+                <option value="allowed_domain">Домен (белый список)</option>
+                <option value="blocked_url_pattern">URL-паттерн</option>
+                <option value="blocked_app">Приложение (.exe)</option>
+                <option value="blocked_title_regex">Regex заголовка</option>
+                <option value="blocked_channel">Канал / автор</option>
+              </select>
+              <input id="ruleValueInput" placeholder="Значение правила (например, shorts или tiktok.com)" />
+              <button type="button" id="btnAddRule" class="btn-sm primary">Добавить</button>
             </div>
             <div id="rulesList" class="full-list"></div>
           </div>
@@ -171,13 +173,11 @@
           <div class="sub-card">
             <div class="row-between">
               <div class="btn-row">
-                <strong>Заблокировано и проверка ошибок</strong>
+                <strong>Последние блокировки</strong>
                 <span class="badge" id="fpCountBadge">0</span>
               </div>
               <div class="btn-row">
-                <button type="button" id="btnAuditModeAll" class="btn-sm active">Все заблокированные</button>
-                <button type="button" id="btnAuditModeFp" class="btn-sm">Подозрительные</button>
-                <button type="button" id="btnAuditLocal" class="btn-sm">Проверить (0 ток.)</button>
+                <button type="button" id="btnRefreshBlocked" class="btn-sm">Обновить</button>
               </div>
             </div>
             <div id="fpAuditList" class="scroll-list-tall"></div>
@@ -216,10 +216,10 @@
               <summary class="muted">Модели и адрес OpenAI API</summary>
               <div class="settings-grid adv-grid">
                 <label>OpenAI Base URL <input id="cfgOpenaiBaseUrl" placeholder="http://127.0.0.1:11434/v1" /></label>
-                <label>Decision-модель <input id="cfgDecisionModel" placeholder="gemini-decision-1" /></label>
-                <label>Текстовая модель <input id="cfgTextModel" placeholder="gemini-3.5-flash-lite" /></label>
-                <label>Vision-модель <input id="cfgVisionModel" placeholder="gemini-decision-1" /></label>
-                <label>Embedding-модель <input id="cfgEmbedModel" placeholder="gemini-embedding-2" /></label>
+                <label>Decision-модель <input id="cfgDecisionModel" placeholder="gemini-2.5-flash-lite" /></label>
+                <label>Текстовая модель <input id="cfgTextModel" placeholder="gemini-2.5-flash-lite" /></label>
+                <label>Vision-модель <input id="cfgVisionModel" placeholder="gemini-2.5-flash-lite" /></label>
+                <label>Embedding-модель <input id="cfgEmbedModel" placeholder="gemini-embedding-001" /></label>
                 <label>Thinking Level
                   <select id="cfgThinkingLevel">
                     <option value="MINIMAL">MINIMAL</option>
@@ -233,6 +233,14 @@
                 <button type="button" id="btnSaveEngineCfg" class="btn-sm primary">Сохранить модели</button>
               </div>
             </details>
+          </div>
+
+          <div class="sub-card">
+            <div class="row-between">
+              <strong>ModelRouter и стадии пайплайна</strong>
+              <span class="muted" id="pipelineStagesLine">Загрузка...</span>
+            </div>
+            <div id="modelsRouterList" class="full-list"></div>
           </div>
 
           <div class="sub-card">

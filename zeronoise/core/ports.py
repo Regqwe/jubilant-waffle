@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Mapping, Protocol, runtime_checkable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Protocol, runtime_checkable
 
 from zeronoise.core.domain.models import (
     ActiveWindowContext,
-    AgentChatMessage,
+    BBox,
     BudgetSnapshot,
     BudgetUsageRow,
     HubEvent,
@@ -16,11 +16,9 @@ from zeronoise.core.domain.models import (
     Observation,
     OverlayObject,
     OverlaySpec,
-    PendingReviewItem,
     RegistrySnapshot,
     RuleEntry,
     RuleKind,
-    RuleProposal,
     SceneSnapshot,
     ToastNotification,
     WorkerInfo,
@@ -38,6 +36,75 @@ if TYPE_CHECKING:
     )
 
 
+ModelKind = Literal["llm", "embedding", "ocr", "decision"]
+
+
+class PromptRegistryPort(Protocol):
+    def get(self, section: str, key: str, default: str = "") -> str: ...
+
+    def render(self, section: str, key: str, **kwargs: Any) -> str: ...
+
+    def reload(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class LLMMessage:
+    role: Literal["user", "assistant"] = "user"
+    text: str = ""
+    # Tuple of (mime_type, base64_data), e.g. ("image/png", "...")
+    images: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class LLMRequest:
+    messages: list[LLMMessage]
+    system_instruction: str = ""
+    model: str = ""
+    temperature: float = 0.1
+    json_mode: bool = False
+    response_schema: dict[str, Any] | None = None
+    thinking_level: str | None = None
+    thinking_budget: int | None = None
+
+
+@dataclass(frozen=True)
+class LLMResponse:
+    text: str
+    model: str
+    provider: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    thinking_tokens: int = 0
+    cached_tokens: int = 0
+    latency_ms: float = 0.0
+
+
+@dataclass(frozen=True)
+class EmbeddingResponse:
+    vectors: list[list[float]]
+    dim: int
+    model: str
+    provider: str
+    input_tokens: int = 0
+    latency_ms: float = 0.0
+
+
+@dataclass(frozen=True)
+class OCRBlock:
+    text: str
+    bbox: BBox | None = None
+    confidence: float = 1.0
+
+
+@dataclass(frozen=True)
+class OCRResponse:
+    text: str
+    blocks: list[OCRBlock] = field(default_factory=list)
+    model: str = ""
+    provider: str = ""
+    latency_ms: float = 0.0
+
+
 @dataclass(frozen=True)
 class AiJudgment:
     id: str
@@ -46,11 +113,95 @@ class AiJudgment:
     confidence: float
     category: str
     reason: str
-    route: str = "cache_only"
 
 
-class EmbeddingEngine(Protocol):
+@dataclass(frozen=True)
+class DecisionRequest:
+    items: list[Observation]
+    policy: PolicyConfig
+    profile: EngineProfile
+    model: str = ""
+    recent_feedback: list[dict[str, Any]] = field(default_factory=list)
+    ocr_texts: dict[str, str] = field(default_factory=dict)
+    is_vision: bool = False
+
+
+@dataclass(frozen=True)
+class DecisionResponse:
+    judgments: dict[str, AiJudgment]
+    provider: str
+    model: str = ""
+    latency_ms: float = 0.0
+    error: str = ""
+
+
+class BaseModelPort(Protocol):
     provider_id: str
+    model_kind: ModelKind
+
+    def is_configured(self) -> bool: ...
+
+    def telemetry_snapshot(self) -> dict[str, Any]: ...
+
+    async def aclose(self) -> None: ...
+
+
+class LLMModelPort(BaseModelPort, Protocol):
+    async def generate(self, req: LLMRequest) -> LLMResponse: ...
+
+    async def verify_key(self, api_key: str, *, profile: EngineProfile) -> dict[str, Any]: ...
+
+
+class EmbeddingModelPort(BaseModelPort, Protocol):
+    async def embed_batch(
+        self,
+        texts: list[str],
+        *,
+        model: str,
+        dim: int,
+        task_type: str = "CLASSIFICATION",
+    ) -> EmbeddingResponse | None: ...
+
+
+class OCRModelPort(BaseModelPort, Protocol):
+    is_local: bool
+
+    async def extract_text(
+        self,
+        image_b64: str,
+        *,
+        mime_type: str = "",
+        model: str = "",
+        prompt_hint: str = "",
+    ) -> OCRResponse: ...
+
+
+class DecisionModelPort(BaseModelPort, Protocol):
+    async def classify(self, req: DecisionRequest) -> DecisionResponse: ...
+
+
+class ModelRouterPort(Protocol):
+    def active_provider(self) -> str: ...
+
+    def get_llm(self, provider: str | None = None) -> LLMModelPort: ...
+
+    def get_embedding(self, provider: str | None = None) -> EmbeddingModelPort: ...
+
+    def get_ocr(self, provider: str | None = None) -> OCRModelPort: ...
+
+    def get_decision(self, provider: str | None = None) -> DecisionModelPort: ...
+
+    def ocr_is_local(self, provider: str | None = None) -> bool: ...
+
+    def is_configured(self, kind: ModelKind = "llm", provider: str | None = None) -> bool: ...
+
+    async def generate(
+        self,
+        req: LLMRequest,
+        *,
+        provider: str | None = None,
+        allow_fallback: bool = True,
+    ) -> LLMResponse: ...
 
     async def embed_batch(
         self,
@@ -59,32 +210,39 @@ class EmbeddingEngine(Protocol):
         model: str,
         dim: int,
         task_type: str = "CLASSIFICATION",
-    ) -> list[list[float]] | None: ...
+        provider: str | None = None,
+    ) -> EmbeddingResponse | None: ...
 
-
-class ClassifierEngine(Protocol):
-    provider_id: str
-
-    async def classify_batch(
+    async def extract_ocr(
         self,
-        items: list[Observation],
+        image_b64: str,
         *,
-        policy: PolicyConfig,
+        mime_type: str = "",
+        model: str = "",
+        prompt_hint: str = "",
+        provider: str | None = None,
+    ) -> OCRResponse: ...
+
+    async def classify(
+        self,
+        req: DecisionRequest,
+        *,
+        provider: str | None = None,
+    ) -> DecisionResponse: ...
+
+    async def verify_provider_key(
+        self,
+        provider: str,
+        api_key: str,
+        *,
         profile: EngineProfile,
-        recent_examples: list[dict[str, Any]],
-    ) -> dict[str, AiJudgment]: ...
+    ) -> dict[str, Any]: ...
 
+    def set_openai_base_url(self, base_url: str) -> None: ...
 
-class AiEngine(EmbeddingEngine, ClassifierEngine, Protocol):
-    def is_configured(self) -> bool: ...
+    def list_models(self) -> list[dict[str, Any]]: ...
 
-    def telemetry_snapshot(self) -> dict[str, Any]: ...
-
-
-class EngineRegistryPort(Protocol):
-    def get(self, provider_id: str) -> AiEngine: ...
-
-    def list_providers(self) -> list[dict[str, Any]]: ...
+    async def aclose(self) -> None: ...
 
 
 class PolicyStorePort(Protocol):
@@ -92,9 +250,13 @@ class PolicyStorePort(Protocol):
 
     def update_policy(self, patch: dict[str, Any]) -> PolicyConfig: ...
 
+    def invalidate_cache(self) -> None: ...
+
 
 class DecisionCachePort(Protocol):
     def get(self, content_hash: str) -> dict[str, Any] | None: ...
+
+    def get_many(self, content_hashes: list[str]) -> dict[str, dict[str, Any]]: ...
 
     def put(
         self,
@@ -108,6 +270,8 @@ class DecisionCachePort(Protocol):
         layer: str,
         ttl_sec: int,
     ) -> None: ...
+
+    def put_many(self, rows: list[dict[str, Any]]) -> None: ...
 
     def clear(self) -> int: ...
 
@@ -129,6 +293,8 @@ class EventLogPort(Protocol):
         engine_layer: str,
         cache_hit: bool,
     ) -> None: ...
+
+    def log_many(self, rows: list[dict[str, Any]]) -> None: ...
 
     def recent(self, limit: int = 50) -> list[dict[str, Any]]: ...
 
@@ -375,57 +541,6 @@ class RuleStorePort(Protocol):
 
     def set_rule_enabled(self, rule_id: int, enabled: bool) -> bool: ...
 
-    def enqueue_pending(
-        self,
-        *,
-        content_hash: str,
-        source: str,
-        app_or_domain: str,
-        url: str,
-        title: str,
-        snippet: str,
-        noise_score: float,
-        confidence: float,
-    ) -> PendingReviewItem: ...
-
-    def list_pending(self, *, status: str = "pending", limit: int = 50) -> list[PendingReviewItem]: ...
-
-    def mark_pending(self, pending_id: int, status: str) -> bool: ...
-
-    def add_proposal(
-        self,
-        *,
-        pending_id: int | None,
-        action: str,
-        rule_kind: RuleKind,
-        rule_value: str,
-        confidence: float,
-        reason: str,
-        status: str = "pending",
-        applied_rule_id: int | None = None,
-    ) -> RuleProposal: ...
-
-    def list_proposals(self, *, status: str | None = None, limit: int = 50) -> list[RuleProposal]: ...
-
-    def get_proposal(self, proposal_id: int) -> RuleProposal | None: ...
-
-    def update_proposal_status(
-        self,
-        proposal_id: int,
-        status: str,
-        *,
-        applied_rule_id: int | None = None,
-    ) -> bool: ...
-
-    def add_chat_message(
-        self,
-        role: str,
-        content: str,
-        tool_calls: list[dict[str, Any]] | None = None,
-    ) -> AgentChatMessage: ...
-
-    def list_chat_messages(self, limit: int = 60) -> list[AgentChatMessage]: ...
-
 
 class InspectionStorePort(Protocol):
     def add_sample(
@@ -460,20 +575,6 @@ class InspectionStorePort(Protocol):
     def delete_sample(self, sample_id: int) -> bool: ...
 
     def clear_samples(self) -> int: ...
-
-
-class AgentMemoryPort(Protocol):
-    def ensure_initialized(self) -> None: ...
-
-    def list_files(self) -> list[str]: ...
-
-    def read_file(self, name: str) -> str: ...
-
-    def write_file(self, name: str, content: str) -> None: ...
-
-    def append_daily_log(self, line: str) -> None: ...
-
-    def build_system_context(self, max_tokens: int = 2000) -> str: ...
 
 
 class NotificationDigestPort(Protocol):
@@ -520,22 +621,6 @@ class HygieneBackupPort(Protocol):
     def get(self, tweak_id: str) -> RegistrySnapshot | None: ...
 
     def remove(self, tweak_id: str) -> bool: ...
-
-
-class ToolChatEngine(Protocol):
-    provider_id: str
-
-    def is_configured(self) -> bool: ...
-
-    async def chat_with_tools(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        system_instruction: str,
-        tools: list[dict[str, Any]],
-        profile: EngineProfile,
-        thinking_level_override: str | None = None,
-    ) -> dict[str, Any]: ...
 
 
 class BudgetLedgerPort(Protocol):

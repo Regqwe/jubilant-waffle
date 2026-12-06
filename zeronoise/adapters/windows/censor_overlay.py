@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
 from ctypes import wintypes
 import hashlib
+import os
 from pathlib import Path
 import threading
 import time
 from typing import Any
 
-from zeronoise.adapters.windows.system_workers import UiaComReader
+from zeronoise.adapters.windows.system_workers import DwmWindowCapturer, UiaComReader
 from zeronoise.adapters.windows.win32_common import (
     CoreWorkerClient,
     EVENT_OBJECT_DESTROY,
@@ -36,6 +38,7 @@ from zeronoise.adapters.windows.win32_common import (
     WS_POPUP,
     WinEventWatcher,
     enable_per_monitor_dpi_v2,
+    encode_bgra_to_png,
     get_foreground_hwnd,
     get_foreground_window_info,
     get_window_rect,
@@ -49,6 +52,12 @@ from zeronoise.adapters.windows.win32_common import (
     update_layered_window_bgra,
 )
 from zeronoise.config import EnvOverrides
+from zeronoise.core.domain.windows import (
+    FORBIDDEN_UIA_PROCESSES,
+    compute_bgra_dhash64,
+    hamming_distance64,
+    is_uia_process_allowed,
+)
 
 
 class LightCensorOverlayRenderer:
@@ -56,8 +65,16 @@ class LightCensorOverlayRenderer:
 
     CLASS_NAME = "ZeroNoiseLightCensorClass"
 
-    def __init__(self, *, env: EnvOverrides | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        env: EnvOverrides | None = None,
+        core_client: Any = None,
+        enable_sensors: bool = False,
+    ) -> None:
         self.env = env
+        self._provided_client = core_client
+        self._enable_sensors = bool(enable_sensors)
         self._lock = threading.RLock()
         self._objects: dict[str, dict[str, Any]] = {}
         self._region_rules: list[dict[str, Any]] = []
@@ -80,7 +97,16 @@ class LightCensorOverlayRenderer:
         self._scan_wake = threading.Event()
         self._wnd_proc_ref: WNDPROC | None = None
         self._dirty = threading.Event()
-        self._client: CoreWorkerClient | None = None
+        self._client: Any = None
+        self._ai_inflight: bool = False
+        self._vision_inflight: bool = False
+        self._last_had_targets: bool = False
+
+        # Unified active-window / dHash sensor state (enabled in unified launcher mode)
+        self._last_sensor_hwnd: int = 0
+        self._last_sensor_scan_ts: float = 0.0
+        self._last_sensor_classified: tuple[int, str, float] = (0, "", 0.0)
+        self._last_dhash_by_hwnd: dict[int, int] = {}
 
     def stop(self) -> None:
         self._stop.set()
@@ -256,7 +282,90 @@ class LightCensorOverlayRenderer:
             out[oid] = reg_obj
         return out
 
-    def _scan_messages_once(self) -> None:
+    def _tick_sensors_for_window(self, fg: Any, client: Any, *, has_message_targets: bool) -> None:
+        now = time.monotonic()
+        if (now - self._last_sensor_scan_ts) * 1000.0 < 250.0:
+            return
+        win_cfg = client.cfg_mgr.get_windows()
+        debounce_ms = max(win_cfg.uia_scan_interval_ms, win_cfg.event_debounce_ms)
+        if (now - self._last_sensor_scan_ts) * 1000.0 < debounce_ms:
+            return
+        self._last_sensor_scan_ts = now
+
+        if is_uia_process_allowed(fg.process_name, win_cfg.uia_allowed_processes):
+            if has_message_targets and (fg.process_name or "").strip().lower() == "telegram.exe":
+                return
+            summary = UiaComReader.read_window_summary(
+                hwnd=fg.hwnd,
+                process_name=fg.process_name,
+                allowed_processes=win_cfg.uia_allowed_processes,
+            )
+            text = (summary or {}).get("uia_name") or fg.title
+            if text:
+                prev_hwnd, prev_txt, prev_ts = self._last_sensor_classified
+                if prev_hwnd == fg.hwnd and prev_txt == text and (now - prev_ts) < 3.0:
+                    return
+                self._last_sensor_classified = (fg.hwnd, text, now)
+                obs_item = {
+                    "id": f"win_{fg.hwnd}",
+                    "source": "uia",
+                    "app_or_domain": fg.process_name,
+                    "title": text[:280],
+                    "hwnd": fg.hwnd,
+                    "bbox": fg.bbox.__dict__ if fg.bbox else None,
+                }
+                try:
+                    client.classify_fast([obs_item])
+                except Exception:
+                    pass
+            return
+
+        # Trap 2 guard: non-UIA windows use dHash-deduped DWM capture only when vision fallback is enabled
+        if not win_cfg.vision_fallback_enabled:
+            return
+        with self._lock:
+            if self._vision_inflight:
+                return
+            self._vision_inflight = True
+
+        def _vision_worker() -> None:
+            try:
+                captured = DwmWindowCapturer.capture_hwnd_bgra(fg.hwnd)
+                if captured is None:
+                    return
+                cw, ch, raw_bgra = captured
+                dhash = compute_bgra_dhash64(cw, ch, raw_bgra)
+                prev_hash = self._last_dhash_by_hwnd.get(fg.hwnd)
+                if prev_hash is not None and hamming_distance64(prev_hash, dhash) <= win_cfg.dhash_hamming_threshold:
+                    return
+                self._last_dhash_by_hwnd[fg.hwnd] = dhash
+                png_bytes = encode_bgra_to_png(cw, ch, raw_bgra)
+                b64 = base64.b64encode(png_bytes).decode("ascii")
+                client.post(
+                    "/api/classify",
+                    {
+                        "items": [
+                            {
+                                "id": f"vis_{fg.hwnd}_{int(time.time())}",
+                                "source": "vision",
+                                "app_or_domain": fg.process_name,
+                                "title": fg.title[:240],
+                                "hwnd": fg.hwnd,
+                                "bbox": fg.bbox.__dict__ if fg.bbox else None,
+                                "image_b64": b64,
+                            }
+                        ]
+                    },
+                )
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._vision_inflight = False
+
+        threading.Thread(target=_vision_worker, name="ZeroNoiseVisionSensor", daemon=True).start()
+
+    def _scan_messages_once(self) -> bool:
         with self._lock:
             region_rules = list(self._region_rules)
             active_objects = dict(self._objects)
@@ -267,18 +376,25 @@ class LightCensorOverlayRenderer:
             custom_prompt = self._custom_prompt
             client = self._client
 
+        fg = get_foreground_window_info()
+        if self._enable_sensors and client is not None and fg is not None and fg.hwnd != self._last_sensor_hwnd:
+            self._last_sensor_hwnd = fg.hwnd
+            try:
+                client.post("/api/window/active", fg.to_dict())
+            except Exception:
+                pass
+
         if filter_mode == "paused" or censorship_mode == "off":
             with self._lock:
                 if self._message_masks:
                     self._message_masks = {}
                     self._dirty.set()
-            return
+            return False
 
-        fg = get_foreground_window_info()
         if fg is None or fg.bbox is None or fg.bbox.w <= 30 or fg.bbox.h <= 30:
-            return
+            return False
         if not is_window_visible_and_not_minimized(fg.hwnd):
-            return
+            return False
 
         proc_low = (fg.process_name or "").lower()
         title_low = (fg.title or "").lower()
@@ -361,12 +477,15 @@ class LightCensorOverlayRenderer:
                         }
                     )
 
-        if not scan_targets:
+        if self._enable_sensors and client is not None:
+            self._tick_sensors_for_window(fg, client, has_message_targets=bool(scan_targets))
+
+        if not scan_targets or proc_low in FORBIDDEN_UIA_PROCESSES:
             with self._lock:
                 if self._message_masks:
                     self._message_masks = {}
                     self._dirty.set()
-            return
+            return False
 
         new_masks: dict[str, dict[str, Any]] = {}
         ai_batch: list[dict[str, Any]] = []
@@ -416,7 +535,8 @@ class LightCensorOverlayRenderer:
 
                 if use_abstract and client is not None:
                     thash = hashlib.sha256(f"{abs_prompt}|{txt}".encode("utf-8")).hexdigest()[:16]
-                    cached = self._msg_verdict_cache.get((rid, thash))
+                    with self._lock:
+                        cached = self._msg_verdict_cache.get((rid, thash))
                     if cached is not None and (now - cached[2]) < 300.0:
                         if cached[0] == "BLOCK":
                             oid = f"msg_{rid}_{idx}"
@@ -443,78 +563,71 @@ class LightCensorOverlayRenderer:
                                 "thash": thash,
                                 "txt": txt,
                                 "abs_prompt": abs_prompt,
-                                "explicit_op": explicit_op,
-                                "item": item,
                             }
                         )
 
-        # Render local keyword & cached AI masks immediately (<30ms) without waiting on network
-        if new_masks:
-            with self._lock:
-                merged_local = {**self._message_masks, **new_masks}
-                if merged_local != self._message_masks:
-                    self._message_masks = merged_local
-                    self._dirty.set()
-
-        if ai_batch and client is not None:
-            obs_payload = [
-                {
-                    "id": f"u_{i}",
-                    "source": "uia",
-                    "app_or_domain": fg.process_name or "desktop",
-                    "title": entry["txt"][:300],
-                    "snippet": str(entry["abs_prompt"] or entry["txt"][300:600]),
-                }
-                for i, entry in enumerate(ai_batch)
-            ]
-            try:
-                resp = client.post("/api/classify", {"items": obs_payload, "force_cloud": True})
-                results = resp.get("results") if isinstance(resp, dict) else []
-                if isinstance(results, list):
-                    by_id = {str(r.get("id")): r for r in results if isinstance(r, dict)}
-                    for i, entry in enumerate(ai_batch):
-                        dec = by_id.get(f"u_{i}")
-                        if not dec:
-                            continue
-                        verdict = str(dec.get("verdict") or "ALLOW").upper()
-                        cat = str(dec.get("category") or "фильтр")
-                        self._msg_verdict_cache[(entry["rid"], entry["thash"])] = (verdict, cat, time.monotonic())
-                        if len(self._msg_verdict_cache) > 500:
-                            self._msg_verdict_cache.clear()
-                        if verdict == "BLOCK":
-                            item = entry["item"]
-                            oid = f"msg_{entry['rid']}_ai_{i}"
-                            mask_obj = {
-                                "id": oid,
-                                "target_hwnd": fg.hwnd,
-                                "x": int(item["x"]),
-                                "y": int(item["y"]),
-                                "w": int(item["w"]),
-                                "h": int(item["h"]),
-                                "title": "Скрыто ZeroNoise",
-                                "badge_label": f"Скрыто ИИ: {cat}"[:44],
-                                "color": "#0e1a30",
-                                "accent": "#fcd34d",
-                                "click_through": True,
-                            }
-                            if entry["explicit_op"] is not None:
-                                mask_obj["explicit_opacity"] = entry["explicit_op"]
-                            new_masks[oid] = mask_obj
-            except Exception:
-                pass
-
+        # Immediately apply current keyword + cached AI masks so scrolled-off overlays disappear without delay.
         with self._lock:
             if new_masks != self._message_masks:
                 self._message_masks = new_masks
                 self._dirty.set()
+            should_spawn_ai = bool(ai_batch and client is not None and not self._ai_inflight)
+            if should_spawn_ai:
+                self._ai_inflight = True
+
+        if should_spawn_ai:
+            batch_snapshot = list(ai_batch)
+            proc_name = fg.process_name or "desktop"
+
+            def _classify_async() -> None:
+                obs_payload = [
+                    {
+                        "id": f"u_{i}",
+                        "source": "uia",
+                        "app_or_domain": proc_name,
+                        "title": entry["txt"][:300],
+                        "snippet": str(entry["abs_prompt"] or entry["txt"][300:600]),
+                    }
+                    for i, entry in enumerate(batch_snapshot)
+                ]
+                has_block = False
+                try:
+                    resp = client.post("/api/classify", {"items": obs_payload, "force_cloud": True})
+                    results = resp.get("results") if isinstance(resp, dict) else []
+                    if isinstance(results, list):
+                        by_id = {str(r.get("id")): r for r in results if isinstance(r, dict)}
+                        ts_now = time.monotonic()
+                        with self._lock:
+                            for i, entry in enumerate(batch_snapshot):
+                                dec = by_id.get(f"u_{i}")
+                                if not dec:
+                                    continue
+                                verdict = str(dec.get("verdict") or "ALLOW").upper()
+                                cat = str(dec.get("category") or "фильтр")
+                                self._msg_verdict_cache[(entry["rid"], entry["thash"])] = (verdict, cat, ts_now)
+                                if verdict == "BLOCK":
+                                    has_block = True
+                            if len(self._msg_verdict_cache) > 500:
+                                self._msg_verdict_cache.clear()
+                except Exception:
+                    pass
+                finally:
+                    with self._lock:
+                        self._ai_inflight = False
+                    if has_block:
+                        self._scan_wake.set()
+
+            threading.Thread(target=_classify_async, name="ZeroNoiseMsgAI", daemon=True).start()
+
+        return True
 
     def _scan_messages_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                self._scan_messages_once()
+                self._last_had_targets = self._scan_messages_once()
             except Exception:
-                pass
-            self._scan_wake.wait(timeout=0.10)
+                self._last_had_targets = False
+            self._scan_wake.wait(timeout=0.12 if self._last_had_targets else 0.45)
             self._scan_wake.clear()
 
     def _sync_windows(self) -> None:
@@ -622,7 +735,6 @@ class LightCensorOverlayRenderer:
             elif etype in {"rules.updated", "proposals.updated"}:
                 if isinstance(payload.get("window_region_rules"), list):
                     self._region_rules = list(payload["window_region_rules"])
-                self._scan_wake.set()
                 self._msg_verdict_cache.clear()
                 self._scan_wake.set()
             elif etype == "window.changed":
@@ -642,6 +754,7 @@ class LightCensorOverlayRenderer:
             if ev == EVENT_SYSTEM_FOREGROUND:
                 with self._lock:
                     self._active_hwnd = hwnd
+                    self._last_sensor_scan_ts = 0.0
                 self._scan_wake.set()
             elif ev in {EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_SCROLLINGEND}:
                 self._scan_wake.set()
@@ -694,7 +807,8 @@ class LightCensorOverlayRenderer:
 
         watcher = WinEventWatcher(self._on_win_event)
         watcher.start()
-        client = CoreWorkerClient(
+        owns_client = self._provided_client is None
+        client = self._provided_client or CoreWorkerClient(
             worker_id="censor_light",
             role="overlay",
             topics=["scene", "policy", "window", "rules", "proposals", "config"],
@@ -712,6 +826,24 @@ class LightCensorOverlayRenderer:
             daemon=True,
         )
         ws_thread.start()
+
+        if self._enable_sensors:
+            try:
+                client.post(
+                    "/api/workers/heartbeat",
+                    {
+                        "worker_id": "censor_light",
+                        "role": "overlay",
+                        "pid": os.getpid(),
+                        "metrics": {
+                            "uia_available": UiaComReader.check_available(),
+                            "sensors_unified": True,
+                            "event_driven": True,
+                        },
+                    },
+                )
+            except Exception:
+                pass
 
         scan_thread = threading.Thread(
             target=self._scan_messages_loop,
@@ -742,5 +874,6 @@ class LightCensorOverlayRenderer:
             for hwnd in list(self._hwnds.values()):
                 USER32.DestroyWindow(wintypes.HWND(hwnd))
             self._hwnds.clear()
-            client.close()
+            if owns_client:
+                client.close()
             self._client = None

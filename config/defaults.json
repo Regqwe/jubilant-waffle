@@ -30,10 +30,10 @@
     "engines": {
       "google": {
         "provider": "google",
-        "decision_model": "gemini-decision-1",
-        "text_model": "gemini-3.5-flash-lite",
-        "vision_model": "gemini-decision-1",
-        "embed_model": "gemini-embedding-2",
+        "decision_model": "gemini-2.5-flash-lite",
+        "text_model": "gemini-2.5-flash-lite",
+        "vision_model": "gemini-2.5-flash-lite",
+        "embed_model": "gemini-embedding-001",
         "embed_dim": 256,
         "thinking_level": "MINIMAL",
         "thinking_budget": 0,
@@ -133,7 +133,6 @@
     "uia_scan_interval_ms": 300,
     "dhash_hamming_threshold": 6,
     "event_debounce_ms": 250,
-    "ocr_enabled": true,
     "vision_fallback_enabled": false,
     "notifications_mode": "reactive",
     "notifications_critical_apps": [

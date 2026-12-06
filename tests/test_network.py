@@ -11,7 +11,7 @@ import httpx
 
 from tests.conftest import InMemorySecretBackend, extract_texts_from_google_embed, text_to_cluster_vector
 from zeronoise.adapters.dpapi_secrets import SecretManager
-from zeronoise.adapters.engines.google import GoogleGeminiEngine
+from zeronoise.adapters.models.google import GeminiEmbeddingModel, GeminiLLMModel
 from zeronoise.adapters.network.proxy import (
     ASSETS_DIR,
     HttpCoreBridgeClient,
@@ -102,32 +102,6 @@ def _make_core_app_and_service(tmp_env):
                 200,
                 json={"embeddings": [{"values": text_to_cluster_vector(t, dim=256)} for t in texts]},
             )
-        if str(request.url).endswith("/v1beta/decisions"):
-            gemini_calls["flash"] += 1
-            text_part = body["input"][0]["text"]
-            items = json.loads(text_part.split("Элементы:\n", 1)[1])
-            answers: dict[str, dict] = {}
-            for idx, it in enumerate(items):
-                is_noise = "невероятный секрет" in it["title"].lower()
-                answers[f"i{idx}_noise"] = {
-                    "type": "noul",
-                    "noul": 0.91 if is_noise else 0.12,
-                    "confidence": 0.91,
-                }
-                answers[f"i{idx}_cat"] = {
-                    "type": "choice",
-                    "choice": "кликбейт" if is_noise else "обучение",
-                    "confidence": 0.91,
-                }
-                answers[f"i{idx}_route"] = {
-                    "type": "choice",
-                    "choice": "cache_only",
-                    "confidence": 0.91,
-                }
-            return httpx.Response(
-                200,
-                json={"answers": answers, "usageMetadata": {"promptTokenCount": 90, "candidatesTokenCount": 0}},
-            )
         if ":generateContent" in url:
             gemini_calls["flash"] += 1
             user_text = body["contents"][0]["parts"][0]["text"]
@@ -158,7 +132,8 @@ def _make_core_app_and_service(tmp_env):
     backend = InMemorySecretBackend()
     secret_mgr = SecretManager(backend, env_engine_keys={"google": "AIza-net-test"})
     mock_http = httpx.AsyncClient(transport=httpx.MockTransport(gemini_mock))
-    google_engine = GoogleGeminiEngine(secret_manager=secret_mgr, client=mock_http)
+    g_llm = GeminiLLMModel(secret_manager=secret_mgr, client=mock_http)
+    g_emb = GeminiEmbeddingModel(secret_manager=secret_mgr, client=mock_http)
 
     tmp_env.google_api_key = "AIza-net-test"
     cfg_mgr = ConfigManager(tmp_env)
@@ -175,7 +150,8 @@ def _make_core_app_and_service(tmp_env):
     app = create_app(
         env=tmp_env,
         config_manager=cfg_mgr,
-        engines_override={"google": google_engine},
+        llm_overrides={"google": g_llm},
+        embedding_overrides={"google": g_emb},
         secret_backend=backend,
     )
 

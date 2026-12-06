@@ -50,7 +50,9 @@ def test_app_entry_self_test_and_mitm_addon_resources(tmp_env) -> None:
     res = app_entry.run_self_test()
     assert res["ok"] is True
     assert res["defaults_exists"] is True
+    assert res["prompts_yaml_exists"] is True
     assert res["shell_html_exists"] is True
+    assert res["network_ready"] is True
     assert res["agent_js_exists"] is True
     assert res["mitmproxy_importable"] is True
     assert res["mitmproxy_rs_importable"] is True
@@ -60,6 +62,59 @@ def test_app_entry_self_test_and_mitm_addon_resources(tmp_env) -> None:
     addon = build_mitm_addon(tmp_env)
     assert b"__ZERONOISE_AGENT_ACTIVE__" in addon.service.agent_js
     assert len(addon.service.agent_css) > 20
+
+
+def test_inprocess_core_client_direct_calls_and_ws_loop(tmp_env) -> None:
+    import asyncio
+    import threading
+    from zeronoise.adapters.windows.inproc_client import InProcessCoreClient
+    from zeronoise.bootstrap import build_container
+
+    container = build_container(env=tmp_env, secret_backend=InMemorySecretBackend())
+    container.rule_store.add_rule(
+        kind="blocked_keyword",
+        value="казино",
+        origin="user",
+        confidence=1.0,
+        reason="test",
+    )
+    client = InProcessCoreClient(
+        container,
+        worker_id="censor_test",
+        role="overlay",
+        topics=["scene", "window", "agent"],
+    )
+    events: list[dict] = []
+    stop_ev = threading.Event()
+    try:
+        reg = client.post("/api/workers/register", {"worker_id": "censor_test", "role": "overlay", "pid": 42})
+        assert reg["worker_id"] == "censor_test"
+
+        win = client.post(
+            "/api/window/active",
+            {"hwnd": 1001, "pid": 2002, "process_name": "Telegram.exe", "title": "Spam", "bbox": {"x": 0, "y": 0, "w": 800, "h": 600}},
+        )
+        assert win["process_name"] == "Telegram.exe"
+
+        decs = client.classify_fast(
+            [{"id": "obs_1", "source": "uia", "app_or_domain": "telegram.exe", "title": "Шок казино выигрыш"}]
+        )
+        assert len(decs) == 1 and decs[0]["verdict"] == "BLOCK"
+
+        ag = client.put("/api/agent/config", {"pet_collapsed": True})
+        assert ag["pet_collapsed"] is True
+
+        async def _run_brief() -> None:
+            task = asyncio.create_task(client.run_ws_loop(on_event=events.append, stop_event=stop_ev))
+            await asyncio.sleep(0.1)
+            stop_ev.set()
+            await task
+
+        asyncio.run(_run_brief())
+        assert any(e.get("type") == "hub.snapshot" for e in events)
+    finally:
+        client.close()
+        container.db.close()
 
 
 def test_network_status_endpoint_and_shell_csp(tmp_env, tmp_path: Path, monkeypatch) -> None:

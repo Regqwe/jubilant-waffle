@@ -1,18 +1,20 @@
-"""Application services for effective dynamic policy, HKCU hygiene, and Windows notification filtering."""
+"""Application services for revision-cached effective dynamic policy, HKCU hygiene, and Windows notifications."""
 
 from __future__ import annotations
 
 import asyncio
 from collections import deque
+import threading
 from typing import TYPE_CHECKING, Any
 
-from zeronoise.core.application.pipeline import DecisionPipeline
+from zeronoise.core.application.orchestrator import PipelineOrchestrator
 from zeronoise.core.domain.models import (
     HubEvent,
     Observation,
     RegistrySnapshot,
     RegistryTweakSpec,
     ToastNotification,
+    merge_unique,
 )
 from zeronoise.core.domain.windows import (
     compute_hygiene_audit,
@@ -33,19 +35,8 @@ if TYPE_CHECKING:
     from zeronoise.config import PolicyConfig
 
 
-def _merge_unique(base: list[str], extra: list[str]) -> list[str]:
-    out = list(base)
-    seen = {x.strip().lower() for x in base if x and x.strip()}
-    for item in extra:
-        clean = (item or "").strip()
-        if clean and clean.lower() not in seen:
-            seen.add(clean.lower())
-            out.append(clean)
-    return out
-
-
 class EffectivePolicyStore:
-    """Implements PolicyStorePort by merging ConfigManager policy with dynamic SQLite rules."""
+    """Implements PolicyStorePort with revision-keyed in-memory cache avoiding per-call SQLite & deep copies."""
 
     def __init__(
         self,
@@ -57,57 +48,83 @@ class EffectivePolicyStore:
         self.config_control = config_control
         self.rule_store = rule_store
         self.data_hub = data_hub
+        self._lock = threading.RLock()
+        self._cached_policy: PolicyConfig | None = None
+        self._cached_key: tuple[int, int] | None = None
+
+    def _current_revs(self) -> tuple[int, int] | None:
+        cfg_rev = getattr(self.config_control, "policy_revision", None)
+        rule_rev = getattr(self.rule_store, "revision", None)
+        if isinstance(cfg_rev, int) and isinstance(rule_rev, int):
+            return (cfg_rev, rule_rev)
+        return None
+
+    def invalidate_cache(self) -> None:
+        with self._lock:
+            self._cached_policy = None
+            self._cached_key = None
 
     def get_policy(self) -> PolicyConfig:
+        revs = self._current_revs()
+        if revs is not None:
+            with self._lock:
+                if self._cached_policy is not None and self._cached_key == revs:
+                    return self._cached_policy
+
         policy = self.config_control.get_policy()
         dynamic = self.rule_store.list_rules(enabled_only=True)
-        if not dynamic:
-            return policy
+        if dynamic:
+            by_kind: dict[str, list[str]] = {
+                "hard_block_domain": [],
+                "blocked_domain": [],
+                "allowed_domain": [],
+                "blocked_url_pattern": [],
+                "blocked_keyword": [],
+            }
+            for rule in dynamic:
+                if rule.kind in by_kind:
+                    by_kind[rule.kind].append(rule.value)
 
-        by_kind: dict[str, list[str]] = {
-            "hard_block_domain": [],
-            "blocked_domain": [],
-            "allowed_domain": [],
-            "blocked_url_pattern": [],
-            "blocked_keyword": [],
-        }
-        for rule in dynamic:
-            if rule.kind in by_kind:
-                by_kind[rule.kind].append(rule.value)
+            policy.domains.hard_block_domains = merge_unique(
+                policy.domains.hard_block_domains, by_kind["hard_block_domain"]
+            )
+            policy.domains.blocked_domains = merge_unique(
+                policy.domains.blocked_domains, by_kind["blocked_domain"]
+            )
+            policy.domains.allowed_domains = merge_unique(
+                policy.domains.allowed_domains, by_kind["allowed_domain"]
+            )
+            policy.domains.blocked_url_patterns = merge_unique(
+                policy.domains.blocked_url_patterns, by_kind["blocked_url_pattern"]
+            )
+            policy.domains.blocked_keywords = merge_unique(
+                policy.domains.blocked_keywords, by_kind["blocked_keyword"]
+            )
 
-        policy.domains.hard_block_domains = _merge_unique(
-            policy.domains.hard_block_domains, by_kind["hard_block_domain"]
-        )
-        policy.domains.blocked_domains = _merge_unique(
-            policy.domains.blocked_domains, by_kind["blocked_domain"]
-        )
-        policy.domains.allowed_domains = _merge_unique(
-            policy.domains.allowed_domains, by_kind["allowed_domain"]
-        )
-        policy.domains.blocked_url_patterns = _merge_unique(
-            policy.domains.blocked_url_patterns, by_kind["blocked_url_pattern"]
-        )
-        policy.domains.blocked_keywords = _merge_unique(
-            policy.domains.blocked_keywords, by_kind["blocked_keyword"]
-        )
+        if revs is not None:
+            with self._lock:
+                self._cached_policy = policy
+                self._cached_key = revs
         return policy
 
     def update_policy(self, patch: dict[str, Any]) -> PolicyConfig:
-        updated = self.config_control.update_policy(patch)
+        self.config_control.update_policy(patch)
+        self.invalidate_cache()
+        effective = self.get_policy()
         if self.data_hub is not None:
             self.data_hub.publish(
                 HubEvent(
                     type="policy.updated",
                     topic="policy",
-                    source="core",
-                    payload=self.get_policy().to_dict(),
+                    source="policy_store",
+                    payload=effective.to_dict(),
                 )
             )
-        return self.get_policy() if updated is not None else updated
+        return effective
 
 
 class HygieneService:
-    """Reversible strictly-HKCU Windows 11 hygiene manager with transactional backups."""
+    """Strictly-HKCU reversible Windows 11 hygiene manager with atomic SQLite original-value backups."""
 
     def __init__(
         self,
@@ -141,29 +158,27 @@ class HygieneService:
     def audit(self) -> list[dict[str, Any]]:
         specs = self.specs()
         backups = self.backup_store.load_all()
-        current_map: dict[str, RegistrySnapshot] = {}
+        current: dict[str, RegistrySnapshot] = {}
         for spec in specs:
-            subkey = validate_hkcu_subkey(spec.subkey)
-            current_map[spec.id] = self.registry.read_value(subkey, spec.value_name)
-        return [item.to_dict() for item in compute_hygiene_audit(specs, current_map, backups)]
+            current[spec.id] = self.registry.read_value(spec.subkey, spec.value_name)
+        items = compute_hygiene_audit(specs, current, backups)
+        return [item.to_dict() for item in items]
 
     def apply(self, tweak_ids: list[str] | None = None, *, risk_level: str | None = None) -> dict[str, Any]:
         specs = self.specs()
-        wanted = set(tweak_ids) if tweak_ids else None
+        selected_set = set(tweak_ids) if tweak_ids else None
         applied_ids: list[str] = []
         skipped_ids: list[str] = []
 
         for spec in specs:
-            if wanted is not None and spec.id not in wanted:
+            if selected_set is not None and spec.id not in selected_set:
                 continue
-            if risk_level is not None and spec.risk_level != risk_level:
+            if selected_set is None and risk_level and spec.risk_level != risk_level:
+                skipped_ids.append(spec.id)
                 continue
             subkey = validate_hkcu_subkey(spec.subkey)
             current = self.registry.read_value(subkey, spec.value_name)
             self.backup_store.save_original_if_absent(spec.id, current)
-            if current.existed and current.value == spec.desired_value:
-                skipped_ids.append(spec.id)
-                continue
             self.registry.write_value(subkey, spec.value_name, spec.value_type, spec.desired_value)
             applied_ids.append(spec.id)
 
@@ -214,19 +229,19 @@ class HygieneService:
 
 
 class NotificationService:
-    """Filters incoming Windows toast notifications through critical allowlist and DecisionPipeline."""
+    """Filters incoming Windows toast notifications through critical allowlist and PipelineOrchestrator."""
 
     def __init__(
         self,
         *,
         config_control: ConfigControlPort,
-        pipeline: DecisionPipeline,
+        orchestrator: PipelineOrchestrator,
         digest_store: NotificationDigestPort,
         listener: NotificationListenerPort | None = None,
         data_hub: DataHubPort | None = None,
     ) -> None:
         self.config_control = config_control
-        self.pipeline = pipeline
+        self.orchestrator = orchestrator
         self.digest_store = digest_store
         self.listener = listener
         self.data_hub = data_hub
@@ -269,15 +284,6 @@ class NotificationService:
                 reason="Критичное уведомление (звонок/2FA/безопасность)",
                 dismissed=False,
             )
-            if self.data_hub is not None:
-                self.data_hub.publish(
-                    HubEvent(
-                        type="notifications.updated",
-                        topic="notifications",
-                        source="notifications",
-                        payload=entry.to_dict(),
-                    )
-                )
             return entry.to_dict()
 
         obs = Observation(
@@ -285,13 +291,14 @@ class NotificationService:
             source="notification",
             app_or_domain=toast.app_name or toast.app_id,
             title=toast.title,
-            snippet=toast.body[:240],
+            snippet=toast.body,
         )
-        decisions = await self.pipeline.classify_batch([obs], fast_only=True)
+        decisions = await self.orchestrator.classify_batch([obs], fast_only=True)
         dec = decisions[0]
+
         dismissed = False
-        if dec.verdict == "BLOCK" and mode in {"reactive", "quiet_gateway"} and self.listener is not None:
-            dismissed = bool(await asyncio.to_thread(self.listener.remove_notification, toast.native_id))
+        if dec.verdict == "BLOCK" and self.listener is not None and toast.native_id > 0:
+            dismissed = await asyncio.to_thread(self.listener.remove_notification, toast.native_id)
 
         entry = await asyncio.to_thread(
             self.digest_store.add_entry,
@@ -301,17 +308,18 @@ class NotificationService:
             title=toast.title,
             body=toast.body,
             verdict=dec.verdict,
-            action=dec.action,
+            action="TOAST_DISMISS" if dec.verdict == "BLOCK" else "ALLOW",
             reason=dec.reason,
             dismissed=dismissed,
         )
+        payload = entry.to_dict()
         if self.data_hub is not None:
             self.data_hub.publish(
                 HubEvent(
-                    type="notifications.updated",
+                    type="notification.filtered",
                     topic="notifications",
                     source="notifications",
-                    payload=entry.to_dict(),
+                    payload=payload,
                 )
             )
-        return entry.to_dict()
+        return payload

@@ -1,4 +1,4 @@
-"""Consolidated HTTP, WebSocket, Shell UI, and MCP route handlers for ZeroNoise Core."""
+"""Consolidated HTTP, WebSocket, and Shell UI route handlers backed by ModelRouter & PipelineOrchestrator."""
 
 from __future__ import annotations
 
@@ -18,29 +18,19 @@ from zeronoise import __version__
 from zeronoise.adapters.http.schemas import (
     AbstractTestDTO,
     ActiveWindowDTO,
-    AgentChatRequestDTO,
     AgentConfigPatchDTO,
-    AgentMemoryUpdateDTO,
-    BlockingApplyPlanDTO,
-    BlockingGenerateDTO,
-    BlockingPreviewDTO,
     BudgetConfigPatchDTO,
     ClassifyRequestDTO,
     ClassifyResponseDTO,
     DecisionDTO,
     EngineKeyRequestDTO,
     EngineKeyTestDTO,
-    FalsePositiveResolveDTO,
-    FalsePositiveRunDTO,
     FeedbackRequestDTO,
-    GoalSynthesizeDTO,
     HygieneActionDTO,
     InspectionSampleCreateDTO,
     InspectionSampleNoteDTO,
-    InspectorAnalyzeDTO,
     MaskImageUploadDTO,
     NotificationIngestDTO,
-    OverlayObjectCreateDTO,
     PolicyPatchDTO,
     RuleCreateDTO,
     RuleToggleDTO,
@@ -49,7 +39,6 @@ from zeronoise.adapters.http.schemas import (
     WorkerRegisterDTO,
 )
 from zeronoise.adapters.network.windows_env import (
-    WindowsCaManager,
     detect_active_vpn_adapters,
     find_mitmdump_executable,
     is_mitmproxy_inprocess_available,
@@ -63,27 +52,36 @@ from zeronoise.core.domain.models import (
     HubEvent,
     Observation,
     ToastNotification,
+    VALID_RULE_KINDS,
     describe_rule_human,
+    extract_enabled_window_region_rules,
+    format_window_region_rule,
+    normalize_domain,
+    parse_window_region_rule,
 )
 from zeronoise.core.domain.scoring import check_domain
-from zeronoise.runtime_paths import resource_path, worker_command
+from zeronoise.runtime_paths import resource_path
 
 
 SHELL_DIR = resource_path("zeronoise", "adapters", "http", "shell")
-DASHBOARD_DIR = SHELL_DIR
 ALLOWED_SHELL_STATIC_FILES = frozenset({"shell.js", "shell.css"})
 
 
 def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
-    """Registers unified desktop shell, data hub, blocking discovery, logs, network, and MCP routes."""
+    """Registers unified desktop shell, data hub, rules, inspector, logs, models, and network routes."""
+
+    def _publish_rules_updated(payload: dict[str, Any]) -> None:
+        enriched = dict(payload)
+        enriched["window_region_rules"] = extract_enabled_window_region_rules(
+            container.rule_store.list_rules(enabled_only=True)
+        )
+        container.data_hub.publish(
+            HubEvent(type="rules.updated", topic="rules", source="http", payload=enriched)
+        )
 
     @app.get("/", response_class=HTMLResponse)
     def root_shell() -> HTMLResponse:
         return desktop_shell()
-
-    @app.get("/static/{filename}")
-    def static_asset(filename: str) -> FileResponse:
-        raise HTTPException(status_code=404, detail="Asset not found")
 
     @app.get("/shell", response_class=HTMLResponse)
     def desktop_shell() -> HTMLResponse:
@@ -112,8 +110,8 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
     def status() -> dict[str, Any]:
         policy = container.policy_store.get_policy()
         profile = policy.active_profile()
-        active_engine = container.engines.get(profile.provider)
         agent_cfg = container.config_manager.get_agent()
+        models = container.model_router.list_models()
         return {
             "status": "ok",
             "version": __version__,
@@ -122,20 +120,29 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
             "active_engine": policy.active_engine,
             "active_profile": profile.to_dict(),
             "secret_backend": container.secret_manager.backend_name,
-            "engine_configured": active_engine.is_configured(),
-            "engines": container.engines.list_providers(),
+            "engine_configured": container.model_router.is_configured("llm", profile.provider),
+            "models": models,
+            "engines": [m for m in models if m.get("kind") == "llm"],
+            "stages": container.orchestrator.stage_names(),
             "semantic_memory": container.semantic_service.metrics(),
             "overlay_objects": container.scene_hub.snapshot().count,
             "agent": agent_cfg.to_dict(),
             "budget": container.budget_guard.snapshot().to_dict(),
             "funnel": container.event_repo.layer_funnel_stats(),
             "workers_count": len(container.data_hub.list_workers()),
-            "pending_count": len(container.rule_store.list_pending(status="pending", limit=200)),
+        }
+
+    @app.get("/api/models", dependencies=[auth_dep])
+    def list_models() -> dict[str, Any]:
+        return {
+            "active_provider": container.model_router.active_provider(),
+            "stages": container.orchestrator.stage_names(),
+            "models": container.model_router.list_models(),
         }
 
     @app.get("/api/hub/state", dependencies=[auth_dep])
     def hub_state() -> dict[str, Any]:
-        return container.mcp_server._build_state_payload()
+        return container.build_state_snapshot()
 
     @app.get("/api/workers", dependencies=[auth_dep])
     def list_workers() -> dict[str, Any]:
@@ -192,17 +199,7 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         policy = container.policy_store.get_policy()
         profile = policy.engines.get(req.provider) or policy.active_profile()
         candidate = req.api_key if (req.api_key or "").strip() else container.secret_manager.get_engine_key(req.provider)
-        engine = container.engines.get(req.provider)
-        if not hasattr(engine, "verify_key"):
-            return {
-                "valid": engine.is_configured(),
-                "provider": req.provider,
-                "status_code": 200 if engine.is_configured() else 0,
-                "latency_ms": 0.0,
-                "key_masked": container.secret_manager.masked_engine_key(req.provider),
-                "had_extra_quotes": False,
-            }
-        return await engine.verify_key(candidate, profile=profile)  # type: ignore[attr-defined]
+        return await container.model_router.verify_provider_key(req.provider, candidate, profile=profile)
 
     @app.post("/api/cache/clear", dependencies=[auth_dep])
     async def clear_cache() -> dict[str, int]:
@@ -213,7 +210,8 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
     async def stats() -> dict[str, Any]:
         st = await asyncio.to_thread(container.event_repo.stats)
         st["semantic_memory"] = container.semantic_service.metrics()
-        st["engines"] = container.engines.list_providers()
+        st["models"] = container.model_router.list_models()
+        st["engines"] = [m for m in st["models"] if m.get("kind") == "llm"]
         st["funnel"] = await asyncio.to_thread(container.event_repo.layer_funnel_stats)
         st["budget"] = container.budget_guard.snapshot().to_dict()
         st["recent_events"] = await asyncio.to_thread(container.event_repo.recent, 50)
@@ -222,7 +220,7 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
     @app.post("/api/classify", response_model=ClassifyResponseDTO, dependencies=[auth_dep])
     async def classify(req: ClassifyRequestDTO) -> ClassifyResponseDTO:
         domain_obs = [item.to_domain() for item in req.items]
-        results = await container.pipeline.classify_batch(
+        results = await container.orchestrator.classify_batch(
             domain_obs,
             fast_only=req.fast_only,
             force_cloud=req.force_cloud,
@@ -272,6 +270,7 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
             updated = container.policy_store.update_policy(patch)
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
+        container.semantic_service.ensure_dim(updated.active_profile().embed_dim)
         await asyncio.to_thread(container.cache_repo.clear)
         return updated.to_dict()
 
@@ -287,26 +286,60 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
 
     @app.post("/api/rules", dependencies=[auth_dep])
     async def add_rule(req: RuleCreateDTO) -> dict[str, Any]:
-        res = await container.mcp_server.call_tool("add_rule", req.model_dump())
-        if res["isError"]:
-            raise HTTPException(status_code=400, detail=res["error"])
-        return res["data"]
+        kind = str(req.kind).strip()
+        if kind not in VALID_RULE_KINDS:
+            raise HTTPException(status_code=400, detail=f"Unsupported rule kind: {kind!r}")
+        raw_val = (req.value or "").strip()
+        if not raw_val:
+            raise HTTPException(status_code=400, detail="Rule value cannot be empty")
+        if kind in {"hard_block_domain", "blocked_domain", "allowed_domain"}:
+            value = normalize_domain(raw_val) or raw_val.lower()
+        elif kind == "blocked_window_region":
+            parsed_reg = parse_window_region_rule(raw_val)
+            if parsed_reg is None:
+                raise HTTPException(status_code=400, detail="Invalid blocked_window_region JSON")
+            value = format_window_region_rule(**parsed_reg)
+        else:
+            value = raw_val
+
+        if kind in {"hard_block_domain", "blocked_domain"} and container.config_manager.get_network().is_sni_bypassed(value):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Protected domain cannot be blocked (sni_bypass_hosts): {value}",
+            )
+
+        entry = await asyncio.to_thread(
+            container.rule_store.add_rule,
+            kind=kind,
+            value=value,
+            origin=req.origin or "user",
+            confidence=float(req.confidence),
+            reason=(req.reason or "Добавлено пользователем")[:240],
+        )
+        cleared = await asyncio.to_thread(container.cache_repo.clear)
+        res = {"rule": entry.to_dict(), "cache_cleared": cleared}
+        _publish_rules_updated(res)
+        return res
 
     @app.delete("/api/rules/{rule_id}", dependencies=[auth_dep])
     async def delete_rule(rule_id: int) -> dict[str, Any]:
-        res = await container.mcp_server.call_tool("remove_rule", {"rule_id": rule_id})
-        if res["isError"]:
-            raise HTTPException(status_code=404, detail=res["error"])
-        return res["data"]
+        deleted = await asyncio.to_thread(container.rule_store.delete_rule, rule_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Rule {rule_id} not found")
+        cleared = await asyncio.to_thread(container.cache_repo.clear)
+        res = {"deleted_rule_id": rule_id, "cache_cleared": cleared}
+        _publish_rules_updated(res)
+        return res
 
     @app.delete("/api/rules", dependencies=[auth_dep])
     async def clear_all_rules() -> dict[str, Any]:
         items = await asyncio.to_thread(container.rule_store.list_rules, enabled_only=False)
         removed = 0
         for r in items:
-            res = await container.mcp_server.call_tool("remove_rule", {"rule_id": r.id})
-            if not res["isError"]:
+            if await asyncio.to_thread(container.rule_store.delete_rule, r.id):
                 removed += 1
+        cleared = await asyncio.to_thread(container.cache_repo.clear)
+        _publish_rules_updated({"cleared": removed, "cache_cleared": cleared})
         container.log_hub.emit("INFO", "filter", f"Удалены все правила ({removed})")
         return {"cleared": removed}
 
@@ -316,66 +349,19 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         if not ok:
             raise HTTPException(status_code=404, detail="Rule not found")
         cleared = await asyncio.to_thread(container.cache_repo.clear)
-        container.data_hub.publish(
-            HubEvent(
-                type="rules.updated",
-                topic="rules",
-                source="http",
-                payload={
-                    "rule_id": rule_id,
-                    "enabled": req.enabled,
-                    "cache_cleared": cleared,
-                    "window_region_rules": container.mcp_server._enabled_window_region_rules(),
-                },
-            )
-        )
-        return {"rule_id": rule_id, "enabled": req.enabled, "cache_cleared": cleared}
-
-    @app.get("/api/pending", dependencies=[auth_dep])
-    async def list_pending(status: str = Query("pending"), limit: int = Query(50, ge=1, le=200)) -> dict[str, Any]:
-        items = await asyncio.to_thread(container.rule_store.list_pending, status=status, limit=limit)
-        return {"items": [p.to_dict() for p in items]}
-
-    @app.post("/api/pending/{pending_id}/dismiss", dependencies=[auth_dep])
-    async def dismiss_pending(pending_id: int) -> dict[str, Any]:
-        ok = await asyncio.to_thread(container.rule_store.mark_pending, pending_id, "dismissed")
-        if not ok:
-            raise HTTPException(status_code=404, detail="Pending item not found")
-        return {"pending_id": pending_id, "status": "dismissed"}
-
-    @app.get("/api/proposals", dependencies=[auth_dep])
-    async def list_proposals(status: str | None = Query(default=None), limit: int = Query(50, ge=1, le=200)) -> dict[str, Any]:
-        items = await asyncio.to_thread(container.rule_store.list_proposals, status=status, limit=limit)
-        return {"proposals": [p.to_dict() for p in items]}
-
-    @app.post("/api/proposals/{proposal_id}/apply", dependencies=[auth_dep])
-    async def apply_proposal(proposal_id: int) -> dict[str, Any]:
-        res = await container.mcp_server.call_tool("apply_proposal", {"proposal_id": proposal_id})
-        if res["isError"]:
-            raise HTTPException(status_code=404, detail=res["error"])
-        return res["data"]
-
-    @app.post("/api/proposals/{proposal_id}/reject", dependencies=[auth_dep])
-    async def reject_proposal(proposal_id: int) -> dict[str, Any]:
-        res = await container.mcp_server.call_tool("reject_proposal", {"proposal_id": proposal_id})
-        if res["isError"]:
-            raise HTTPException(status_code=404, detail=res["error"])
-        return res["data"]
-
-    @app.post("/api/proposals/apply-all", dependencies=[auth_dep])
-    async def apply_all_proposals() -> dict[str, Any]:
-        pending = await asyncio.to_thread(container.rule_store.list_proposals, status="pending", limit=100)
-        applied_ids: list[int] = []
-        for p in pending:
-            res = await container.mcp_server.call_tool("apply_proposal", {"proposal_id": p.id})
-            if not res["isError"]:
-                applied_ids.append(p.id)
-        return {"applied_count": len(applied_ids), "applied_ids": applied_ids}
+        res = {"rule_id": rule_id, "enabled": req.enabled, "cache_cleared": cleared}
+        _publish_rules_updated(res)
+        return res
 
     @app.get("/api/runtime", dependencies=[auth_dep])
     def get_runtime() -> dict[str, Any]:
         rt = container.config_manager.get_runtime()
-        return {"runtime": rt.model_dump(), "engines": container.engines.list_providers()}
+        models = container.model_router.list_models()
+        return {
+            "runtime": rt.model_dump(),
+            "models": models,
+            "engines": [m for m in models if m.get("kind") == "llm"],
+        }
 
     @app.put("/api/runtime", dependencies=[auth_dep])
     def update_runtime(req: RuntimePatchDTO) -> dict[str, Any]:
@@ -385,10 +371,13 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
         if "openai_base_url" in patch:
-            eng = container.engines.get("openai_compat")
-            if hasattr(eng, "set_base_url"):
-                eng.set_base_url(updated.openai_base_url)  # type: ignore[attr-defined]
-        payload = {"runtime": updated.model_dump(), "engines": container.engines.list_providers()}
+            container.model_router.set_openai_base_url(updated.openai_base_url)
+        models = container.model_router.list_models()
+        payload = {
+            "runtime": updated.model_dump(),
+            "models": models,
+            "engines": [m for m in models if m.get("kind") == "llm"],
+        }
         container.data_hub.publish(
             HubEvent(type="config.updated", topic="config", source="http", payload={"section": "runtime", "runtime": payload["runtime"]})
         )
@@ -463,119 +452,49 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         )
         return {"stopped": True}
 
-    @app.post("/api/inspector/analyze", dependencies=[auth_dep])
-    async def analyze_inspector_samples(req: InspectorAnalyzeDTO = Body(default_factory=InspectorAnalyzeDTO)) -> dict[str, Any]:
-        return await container.discovery_service.analyze_samples(
-            sample_ids=req.sample_ids,
-            user_goal=req.user_goal,
-            auto_apply=req.auto_apply,
-        )
-
-    @app.post("/api/discovery/synthesize", dependencies=[auth_dep])
-    async def synthesize_rules_from_goal(req: GoalSynthesizeDTO) -> dict[str, Any]:
-        try:
-            return await container.discovery_service.synthesize_from_goal(
-                goal=req.goal,
-                auto_apply=req.auto_apply,
-                update_policy_topics=req.update_policy_topics,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/blocking/preview", dependencies=[auth_dep])
-    async def preview_blocking_plan(req: BlockingPreviewDTO) -> dict[str, Any]:
-        try:
-            return await container.discovery_service.preview_blocking_plan(
-                description=req.description,
-                use_picked_samples=req.use_picked_samples,
-                abstract_enabled=req.abstract_enabled,
-                sample_scopes=req.sample_scopes,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/blocking/apply-plan", dependencies=[auth_dep])
-    async def apply_blocking_plan(req: BlockingApplyPlanDTO) -> dict[str, Any]:
-        res = await container.discovery_service.apply_blocking_plan(
-            rules=req.rules,
-            description=req.description,
-            abstract_enabled=req.abstract_enabled,
-            blocked_categories=req.blocked_categories,
-            allowed_topics=req.allowed_topics,
-            mark_sample_ids=req.mark_sample_ids,
-        )
-        container.log_hub.emit(
-            "INFO",
-            "filter",
-            f"{res.get('summary', 'План блокировки применён')}",
-        )
-        return res
-
-    @app.post("/api/blocking/generate", dependencies=[auth_dep])
-    async def generate_blocking_rules(req: BlockingGenerateDTO) -> dict[str, Any]:
-        try:
-            res = await container.discovery_service.generate_blocking_rules(
-                description=req.description,
-                auto_apply=req.auto_apply,
-                use_picked_samples=req.use_picked_samples,
-                abstract_enabled=req.abstract_enabled,
-                sample_scopes=req.sample_scopes,
-            )
-            container.log_hub.emit(
-                "INFO",
-                "ai" if res.get("ai_used") else "filter",
-                f"{res.get('summary', 'Сгенерированы правила')} (новых правил: {len(res.get('proposals') or [])})",
-            )
-            return res
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
     @app.post("/api/blocking/test-abstract", dependencies=[auth_dep])
     async def test_abstract_blocking(req: AbstractTestDTO) -> dict[str, Any]:
+        """Simulates classification via PipelineOrchestrator with isolated policy_override (zero global mutation)."""
         clean_txt = (req.text or "").strip()
         if not clean_txt:
             raise HTTPException(status_code=400, detail="Введите текст сообщения для проверки")
-        cur_pol = container.policy_store.get_policy()
-        temp_patch: dict[str, Any] = {}
-        restore_patch: dict[str, Any] = {}
-        if cur_pol.mode == "paused":
-            temp_patch["mode"] = "focus"
-            restore_patch["mode"] = "paused"
+        temp_pol = container.policy_store.get_policy().model_copy(deep=True)
+        if temp_pol.mode == "paused":
+            temp_pol.mode = "focus"
         req_desc = (req.description or "").strip()
-        if req_desc and req_desc != cur_pol.custom_prompt:
-            temp_patch["custom_prompt"] = req_desc
-            restore_patch["custom_prompt"] = cur_pol.custom_prompt
-        if temp_patch:
-            container.policy_store.update_policy(temp_patch)
+        if req_desc:
+            temp_pol.custom_prompt = req_desc
+
         t0 = time.perf_counter()
-        try:
-            obs = Observation(
-                id=f"abs_test_{secrets.token_hex(4)}",
-                source="uia",
-                app_or_domain=(req.app_or_domain or "Telegram.exe").strip(),
-                title=clean_txt[:300],
-                snippet=clean_txt[300:700],
-            )
-            decisions = await container.pipeline.classify_batch([obs], force_cloud=True)
-            d = decisions[0]
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            container.log_hub.emit(
-                "INFO",
-                "ai",
-                f"Тест ИИ [{d.layer}] → {d.verdict} ({d.category}, {latency_ms} мс): {clean_txt[:70]}",
-            )
-            return {
-                "verdict": d.verdict,
-                "action": d.action,
-                "category": d.category,
-                "reason": d.reason,
-                "layer": d.layer,
-                "confidence": d.confidence,
-                "latency_ms": latency_ms,
-            }
-        finally:
-            if restore_patch:
-                container.policy_store.update_policy(restore_patch)
+        obs = Observation(
+            id=f"abs_test_{secrets.token_hex(4)}",
+            source="uia",
+            app_or_domain=(req.app_or_domain or "Telegram.exe").strip(),
+            title=clean_txt[:300],
+            snippet=clean_txt[300:700],
+        )
+        decisions = await container.orchestrator.classify_batch(
+            [obs],
+            force_cloud=True,
+            policy_override=temp_pol,
+            persist=False,
+        )
+        d = decisions[0]
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        container.log_hub.emit(
+            "INFO",
+            "ai",
+            f"Тест ИИ [{d.layer}] -> {d.verdict} ({d.category}, {latency_ms} мс): {clean_txt[:70]}",
+        )
+        return {
+            "verdict": d.verdict,
+            "action": d.action,
+            "category": d.category,
+            "reason": d.reason,
+            "layer": d.layer,
+            "confidence": d.confidence,
+            "latency_ms": latency_ms,
+        }
 
     @app.get("/api/logs", dependencies=[auth_dep])
     def get_logs(limit: int = Query(200, ge=1, le=500), category: str | None = Query(default=None)) -> dict[str, Any]:
@@ -610,30 +529,6 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         payload = updated.to_dict()
         container.data_hub.publish(HubEvent(type="agent.config_updated", topic="agent", source="http", payload=payload))
         return payload
-
-    @app.get("/api/agent/messages", dependencies=[auth_dep])
-    async def get_agent_messages(limit: int = Query(50, ge=1, le=200)) -> dict[str, Any]:
-        msgs = await asyncio.to_thread(container.rule_store.list_chat_messages, limit)
-        return {"messages": [m.to_dict() for m in msgs]}
-
-    @app.post("/api/agent/chat", dependencies=[auth_dep])
-    async def agent_chat(req: AgentChatRequestDTO) -> dict[str, Any]:
-        try:
-            return await container.agent_service.chat(req.message)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/agent/heartbeat", dependencies=[auth_dep])
-    async def agent_heartbeat(force: bool = Query(True)) -> dict[str, Any]:
-        return await container.agent_service.run_heartbeat(force=force)
-
-    @app.get("/api/agent/memory", dependencies=[auth_dep])
-    async def list_agent_memory() -> dict[str, Any]:
-        names = await asyncio.to_thread(container.agent_memory.list_files)
-        files = {name: await asyncio.to_thread(container.agent_memory.read_file, name) for name in names}
-        max_tok = container.config_manager.get_budget().max_heartbeat_context_tokens
-        token_stats = await asyncio.to_thread(container.agent_memory.context_token_stats, max_tok)
-        return {"files": files, "token_stats": token_stats}
 
     @app.get("/api/budget", dependencies=[auth_dep])
     def get_budget_status() -> dict[str, Any]:
@@ -697,53 +592,6 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
                 }
             )
         return {"items": items, "total_raw": total_raw, "unique_count": len(items)}
-
-    @app.get("/api/audit/false-positives", dependencies=[auth_dep])
-    async def get_false_positives(
-        limit: int = Query(150, ge=1, le=300),
-        min_risk: float = Query(0.25, ge=0.0, le=1.0),
-        include_resolved: bool = Query(False),
-    ) -> dict[str, Any]:
-        return await container.fp_audit_service.scan(
-            limit=limit,
-            min_risk=min_risk,
-            include_resolved=include_resolved,
-            use_ai=False,
-            publish_event=False,
-        )
-
-    @app.post("/api/audit/false-positives/run", dependencies=[auth_dep])
-    async def run_false_positives_audit(
-        req: FalsePositiveRunDTO = Body(default_factory=FalsePositiveRunDTO),
-    ) -> dict[str, Any]:
-        return await container.fp_audit_service.scan(
-            limit=max(1, min(300, req.limit)),
-            min_risk=max(0.0, min(1.0, req.min_risk)),
-            include_resolved=req.include_resolved,
-            use_ai=req.use_ai,
-        )
-
-    @app.post("/api/audit/false-positives/resolve", dependencies=[auth_dep])
-    async def resolve_false_positive(req: FalsePositiveResolveDTO) -> dict[str, Any]:
-        try:
-            return await container.fp_audit_service.resolve(
-                event_id=req.event_id,
-                resolution=req.resolution,
-                rule_id=req.rule_id,
-                extra_event_ids=req.extra_event_ids,
-            )
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.put("/api/agent/memory/{name}", dependencies=[auth_dep])
-    async def update_agent_memory(name: str, req: AgentMemoryUpdateDTO) -> dict[str, Any]:
-        try:
-            await asyncio.to_thread(container.agent_memory.write_file, name, req.content)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"name": name, "saved": True}
 
     @app.get("/api/windows/config", dependencies=[auth_dep])
     def get_windows_config() -> dict[str, Any]:
@@ -938,22 +786,6 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
     async def start_network_uac() -> dict[str, Any]:
         return await asyncio.to_thread(launch_elevated_network_worker)
 
-    @app.post("/mcp", dependencies=[auth_dep])
-    async def mcp_endpoint(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        resp = await container.mcp_server.handle_jsonrpc(payload)
-        return resp if resp is not None else {"jsonrpc": "2.0", "ok": True}
-
-    @app.get("/mcp/info", dependencies=[auth_dep])
-    def mcp_info() -> dict[str, Any]:
-        rt = container.config_manager.get_runtime()
-        return {
-            "http_endpoint": f"http://{rt.host}:{rt.port}/mcp",
-            "auth_header": "X-ZeroNoise-Token",
-            "stdio_command": worker_command("--role", "mcp-stdio", prefer_console=True),
-            "tools_count": len(container.mcp_server.list_tools()),
-            "resources_count": len(container.mcp_server.list_resources()),
-        }
-
     @app.get("/api/feedback", dependencies=[auth_dep])
     async def list_feedback(limit: int = Query(20, ge=1, le=100)) -> dict[str, Any]:
         items = await asyncio.to_thread(container.vector_repo.recent_user_feedback, limit)
@@ -977,46 +809,6 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         if res is None:
             raise HTTPException(status_code=404, detail="Vector entry not found")
         return res
-
-    @app.get("/api/overlay/scene", dependencies=[auth_dep])
-    def get_overlay_scene() -> dict[str, Any]:
-        return container.scene_hub.snapshot().to_dict()
-
-    @app.post("/api/overlay/objects", dependencies=[auth_dep])
-    def add_overlay_object(payload: OverlayObjectCreateDTO) -> dict[str, Any]:
-        return container.scene_hub.upsert(payload.to_domain()).to_dict()
-
-    @app.delete("/api/overlay/objects/{obj_id}", dependencies=[auth_dep])
-    def delete_overlay_object(obj_id: str) -> dict[str, str]:
-        if not container.scene_hub.remove(obj_id):
-            raise HTTPException(status_code=404, detail="Overlay object not found")
-        return {"deleted": obj_id}
-
-    @app.delete("/api/overlay/hwnd/{target_hwnd}", dependencies=[auth_dep])
-    def delete_overlay_by_hwnd(target_hwnd: int) -> dict[str, int]:
-        removed = container.scene_hub.remove_by_hwnd(target_hwnd)
-        return {"target_hwnd": target_hwnd, "removed": removed}
-
-    @app.post("/api/overlay/clear", dependencies=[auth_dep])
-    def clear_overlay() -> dict[str, int]:
-        return {"cleared": container.scene_hub.clear()}
-
-    @app.websocket("/ws/scene")
-    async def scene_websocket(websocket: WebSocket, token: str = Query(default="")) -> None:
-        if not token or not secrets.compare_digest(token, container.api_token):
-            await websocket.close(code=1008)
-            return
-        await websocket.accept()
-        queue = container.scene_hub.subscribe()
-        try:
-            await websocket.send_json(container.scene_hub.snapshot().to_dict())
-            while True:
-                snap_payload = await queue.get()
-                await websocket.send_json(snap_payload)
-        except WebSocketDisconnect:
-            pass
-        finally:
-            container.scene_hub.unsubscribe(queue)
 
     @app.websocket("/ws/hub")
     async def hub_websocket(
@@ -1082,7 +874,7 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
 
         reader_task = asyncio.create_task(_reader())
         try:
-            init_snap = container.mcp_server._build_state_payload()
+            init_snap = container.build_state_snapshot()
             init_snap["scene"] = container.scene_hub.snapshot().to_dict()
             await websocket.send_json({"type": "hub.snapshot", "topic": "hub", "payload": init_snap})
             while True:

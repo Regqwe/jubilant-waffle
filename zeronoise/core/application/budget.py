@@ -42,10 +42,7 @@ class BudgetGuardService:
         budget_cfg = self.config_control.get_budget()
         pricing = budget_cfg.model_pricing_usd_per_1m.get(model)
         if pricing is None:
-            # Conservative fallback pricing if a custom model name isn't mapped
-            pricing = budget_cfg.model_pricing_usd_per_1m.get("gemini-3.5-flash-lite")
-        if pricing is None:
-            in_rate, out_rate, think_rate = 0.30, 2.50, 2.50
+            in_rate, out_rate, think_rate = 0.20, 1.00, 1.00
         else:
             in_rate = float(pricing.input)
             out_rate = float(pricing.output)
@@ -79,13 +76,11 @@ class BudgetGuardService:
             snap = self.snapshot()
             if snap.daily_budget_usd <= 0.0 or snap.spent_usd >= snap.daily_budget_usd - 1e-9:
                 self.ledger.record_blocked_call(day_utc=snap.day_utc, provider=provider, model=model)
-                updated = self.snapshot()
-                self._announce_exhausted_once(updated, "daily_usd_limit_reached")
+                self._announce_exhausted_once(snap, "daily_usd_limit_reached")
                 return False, "daily_usd_limit_reached"
             if vision_crops > 0 and (snap.vision_crops_used + int(vision_crops)) > snap.max_vision_crops_per_day:
                 self.ledger.record_blocked_call(day_utc=snap.day_utc, provider=provider, model=model)
-                updated = self.snapshot()
-                self._announce_exhausted_once(updated, "daily_vision_cap_reached")
+                self._announce_exhausted_once(snap, "daily_vision_cap_reached")
                 return False, "daily_vision_cap_reached"
             return True, "ok"
 

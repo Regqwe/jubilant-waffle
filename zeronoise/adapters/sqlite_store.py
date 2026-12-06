@@ -235,6 +235,25 @@ class SqliteDecisionCacheRepo:
             ).fetchone()
             return dict(row) if row else None
 
+    def get_many(self, content_hashes: list[str]) -> dict[str, dict[str, Any]]:
+        if not content_hashes:
+            return {}
+        now = time.time()
+        unique = list(dict.fromkeys(content_hashes))
+        out: dict[str, dict[str, Any]] = {}
+        with self.db.lock:
+            for start in range(0, len(unique), 200):
+                chunk = unique[start : start + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self.db.conn.execute(
+                    f"SELECT * FROM decision_cache WHERE content_hash IN ({placeholders}) AND expires_at > ?",
+                    (*chunk, now),
+                ).fetchall()
+                for row in rows:
+                    d = dict(row)
+                    out[str(d["content_hash"])] = d
+        return out
+
     def put(
         self,
         *,
@@ -247,10 +266,41 @@ class SqliteDecisionCacheRepo:
         layer: str,
         ttl_sec: int,
     ) -> None:
+        self.put_many(
+            [
+                {
+                    "content_hash": content_hash,
+                    "verdict": verdict,
+                    "noise_score": noise_score,
+                    "confidence": confidence,
+                    "category": category,
+                    "reason": reason,
+                    "layer": layer,
+                    "ttl_sec": ttl_sec,
+                }
+            ]
+        )
+
+    def put_many(self, rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            return
         now = time.time()
-        expires_at = now + max(1, int(ttl_sec))
+        params = [
+            (
+                str(r["content_hash"]),
+                str(r["verdict"]),
+                float(r["noise_score"]),
+                float(r["confidence"]),
+                str(r["category"])[:80],
+                str(r["reason"])[:240],
+                str(r["layer"])[:40],
+                now,
+                now + max(1, int(r["ttl_sec"])),
+            )
+            for r in rows
+        ]
         with self.db.lock:
-            self.db.conn.execute(
+            self.db.conn.executemany(
                 """
                 INSERT INTO decision_cache
                     (content_hash, verdict, noise_score, confidence, category, reason, layer, created_at, expires_at)
@@ -265,20 +315,11 @@ class SqliteDecisionCacheRepo:
                     created_at=excluded.created_at,
                     expires_at=excluded.expires_at
                 """,
-                (
-                    content_hash,
-                    verdict,
-                    float(noise_score),
-                    float(confidence),
-                    category[:80],
-                    reason[:240],
-                    layer[:40],
-                    now,
-                    expires_at,
-                ),
+                params,
             )
-            self._writes += 1
-            if self._writes % 100 == 0:
+            prev_writes = self._writes
+            self._writes += len(params)
+            if (prev_writes // 100) != (self._writes // 100):
                 self._prune_locked(now)
             self.db.conn.commit()
 
@@ -326,31 +367,59 @@ class SqliteEventLogRepo:
         engine_layer: str,
         cache_hit: bool,
     ) -> None:
+        self.log_many(
+            [
+                {
+                    "source": source,
+                    "app_or_domain": app_or_domain,
+                    "url": url,
+                    "title": title,
+                    "verdict": verdict,
+                    "action": action,
+                    "noise_score": noise_score,
+                    "confidence": confidence,
+                    "category": category,
+                    "reason": reason,
+                    "engine_layer": engine_layer,
+                    "cache_hit": cache_hit,
+                }
+            ]
+        )
+
+    def log_many(self, rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            return
+        now = time.time()
+        params = [
+            (
+                now,
+                str(r["source"])[:32],
+                str(r["app_or_domain"])[:160],
+                str(r["url"])[:500],
+                str(r["title"])[:300],
+                str(r["verdict"])[:16],
+                str(r["action"])[:32],
+                float(r["noise_score"]),
+                float(r["confidence"]),
+                str(r["category"])[:80],
+                str(r["reason"])[:240],
+                str(r["engine_layer"])[:40],
+                1 if r.get("cache_hit") else 0,
+            )
+            for r in rows
+        ]
         with self.db.lock:
-            self.db.conn.execute(
+            self.db.conn.executemany(
                 """
                 INSERT INTO events
                     (ts, source, app_or_domain, url, title, verdict, action, noise_score, confidence, category, reason, engine_layer, cache_hit)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (
-                    time.time(),
-                    source[:32],
-                    app_or_domain[:160],
-                    url[:500],
-                    title[:300],
-                    verdict[:16],
-                    action[:32],
-                    float(noise_score),
-                    float(confidence),
-                    category[:80],
-                    reason[:240],
-                    engine_layer[:40],
-                    1 if cache_hit else 0,
-                ),
+                params,
             )
-            self._writes += 1
-            if self._writes % 100 == 0:
+            prev_writes = self._writes
+            self._writes += len(params)
+            if (prev_writes // 100) != (self._writes // 100):
                 count = self.db.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
                 if count > self.max_events:
                     self.db.conn.execute(
@@ -571,10 +640,11 @@ class SqliteVectorStoreRepo:
 
 
 class SqliteRuleStoreRepo:
-    """Repository for dynamic rules, pending review queue, agent proposals, and chat history."""
+    """Repository for dynamic rules with revision tracking for EffectivePolicyStore cache."""
 
     def __init__(self, db: SqliteDatabase) -> None:
         self.db = db
+        self.revision: int = 0
 
     @staticmethod
     def _row_to_rule(row: sqlite3.Row) -> RuleEntry:
@@ -662,6 +732,7 @@ class SqliteRuleStoreRepo:
                 (kind, clean_val),
             ).fetchone()
             self.db.conn.commit()
+            self.revision += 1
             assert row is not None
             return self._row_to_rule(row)
 
@@ -669,7 +740,10 @@ class SqliteRuleStoreRepo:
         with self.db.lock:
             cur = self.db.conn.execute("DELETE FROM rules WHERE id = ?", (int(rule_id),))
             self.db.conn.commit()
-            return cur.rowcount > 0
+            if cur.rowcount > 0:
+                self.revision += 1
+                return True
+            return False
 
     def set_rule_enabled(self, rule_id: int, enabled: bool) -> bool:
         with self.db.lock:
@@ -678,7 +752,10 @@ class SqliteRuleStoreRepo:
                 (1 if enabled else 0, int(rule_id)),
             )
             self.db.conn.commit()
-            return cur.rowcount > 0
+            if cur.rowcount > 0:
+                self.revision += 1
+                return True
+            return False
 
     def enqueue_pending(
         self,

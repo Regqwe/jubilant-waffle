@@ -1,4 +1,4 @@
-"""Architectural boundary, no-Docker, and unified ConfigManager tests."""
+"""Architectural boundary, unified model isolation, no-dead-modules, and ConfigManager tests."""
 
 from __future__ import annotations
 
@@ -80,6 +80,9 @@ def test_application_depends_only_on_domain_and_ports() -> None:
     violations: list[str] = []
     for py_file in sorted((ROOT / "core" / "application").rglob("*.py")):
         rel = py_file.relative_to(ROOT)
+        content = py_file.read_text(encoding="utf-8")
+        assert "chat_with_tools" not in content
+        assert "decide_batch" not in content
         for line, mod in _imports_in(py_file):
             top = mod.split(".")[0]
             if top in FRAMEWORKS:
@@ -89,27 +92,47 @@ def test_application_depends_only_on_domain_and_ports() -> None:
     assert violations == []
 
 
-def test_ai_engines_are_isolated_from_each_other() -> None:
+def test_model_adapters_are_isolated_from_each_other() -> None:
     violations: list[str] = []
-    google_py = ROOT / "adapters" / "engines" / "google.py"
-    openai_py = ROOT / "adapters" / "engines" / "openai_compat.py"
+    google_py = ROOT / "adapters" / "models" / "google.py"
+    openai_py = ROOT / "adapters" / "models" / "openai_compat.py"
+    ocr_py = ROOT / "adapters" / "models" / "ocr.py"
+    decision_py = ROOT / "adapters" / "models" / "decision.py"
 
     for line, mod in _imports_in(google_py):
         if "openai_compat" in mod:
             violations.append(f"google.py:{line} imports {mod}")
     for line, mod in _imports_in(openai_py):
-        if "adapters.engines.google" in mod:
+        if "adapters.models.google" in mod:
             violations.append(f"openai_compat.py:{line} imports {mod}")
+    for mod_py in (ocr_py, decision_py):
+        for line, mod in _imports_in(mod_py):
+            if "adapters.models.google" in mod or "openai_compat" in mod:
+                violations.append(f"{mod_py.name}:{line} imports concrete provider {mod}")
     assert violations == []
 
+    # All prompts must live in config/prompts.yaml, never hardcoded in stages/decision/ocr
+    assert (CONFIG_DIR / "prompts.yaml").exists()
+    for py_path in (ROOT / "core" / "application" / "stages.py", decision_py, ocr_py):
+        txt = py_path.read_text(encoding="utf-8")
+        assert "Ты строгий и быстрый классификатор" not in txt
+        assert "Ты точный OCR-экстрактор" not in txt
 
-def test_no_docker_or_posix_secret_artifacts() -> None:
+
+def test_no_legacy_or_removed_ai_artifacts() -> None:
     for removed in (
         PROJECT_ROOT / "Dockerfile",
         PROJECT_ROOT / "docker-compose.yml",
         PROJECT_ROOT / ".dockerignore",
         ROOT / "adapters" / "secrets" / "posix_file.py",
         ROOT / "core" / "domain" / "youtube_filter.py",
+        ROOT / "adapters" / "engines",
+        ROOT / "adapters" / "agent_memory.py",
+        ROOT / "core" / "application" / "discovery.py",
+        ROOT / "core" / "application" / "audit.py",
+        ROOT / "core" / "application" / "mcp_and_agent.py",
+        ROOT / "core" / "application" / "pipeline.py",
+        ROOT / "mcp_stdio.py",
     ):
         assert not removed.exists(), f"Unexpected artifact remains: {removed}"
 
@@ -146,6 +169,8 @@ def test_unified_config_manager_defaults_validation_and_persistence(tmp_path: Pa
     assert cfg.policy.mode == "focus"
     assert cfg.policy.active_engine == "google"
     assert "google" in cfg.policy.engines
+    assert cfg.policy.engines["google"].text_model == "gemini-2.5-flash-lite"
+    assert cfg.policy.engines["google"].embed_model == "gemini-embedding-001"
     assert cfg.policy.blocked_categories == []
     assert cfg.policy.allowed_topics == []
     assert cfg.policy.custom_prompt == ""
@@ -159,7 +184,7 @@ def test_unified_config_manager_defaults_validation_and_persistence(tmp_path: Pa
     for required_bypass in ("accounts.google.com", "online.sberbank.ru", "localhost", "github.com"):
         assert required_bypass in cfg.network.sni_bypass_hosts
 
-    # Custom defaults.json embed_dim must flow into SemanticMemoryService (not a separate settings default)
+    # Custom defaults.json embed_dim must flow into SemanticMemoryService
     custom_cfg_dir = tmp_path / "custom_config"
     custom_cfg_dir.mkdir(parents=True)
     raw_defaults = json.loads((CONFIG_DIR / "defaults.json").read_text(encoding="utf-8"))
@@ -181,6 +206,13 @@ def test_unified_config_manager_defaults_validation_and_persistence(tmp_path: Pa
     container = build_container(env, config_manager=mgr)
     try:
         assert container.semantic_service.dim == 128
+        assert container.orchestrator.stage_names() == [
+            "cache",
+            "fast_rules",
+            "ocr",
+            "semantic_memory",
+            "llm_classifier",
+        ]
     finally:
         container.db.close()
 
@@ -189,8 +221,10 @@ def test_unified_config_manager_defaults_validation_and_persistence(tmp_path: Pa
         mgr.update_policy({"thresholds": {"semantic_allow": 0.9, "semantic_block": 0.5}})
     assert mgr.get_policy().thresholds.semantic_allow == 0.28
 
-    # Valid updates persist to data/config.json and survive reload()
+    # Valid updates persist to data/config.json, bump policy_revision, and survive reload()
+    rev_before = mgr.policy_revision
     mgr.update_policy({"mode": "balanced"})
+    assert mgr.policy_revision == rev_before + 1
     mgr.update_network({"listen_port": 8899})
     assert mgr.user_config_path.exists()
 

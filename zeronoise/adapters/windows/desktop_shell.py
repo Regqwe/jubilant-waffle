@@ -96,10 +96,17 @@ class DesktopShellRunner:
     HOTKEY_ID = 101
     HOTKEY_INSPECT_ID = 102
 
-    def __init__(self, *, env: EnvOverrides | None = None, border_px: int = 5) -> None:
+    def __init__(
+        self,
+        *,
+        env: EnvOverrides | None = None,
+        border_px: int = 5,
+        core_client: Any = None,
+    ) -> None:
         self.env = env
         self.border_px = max(3, int(border_px))
-        self.client = CoreWorkerClient(
+        self._owns_client = core_client is None
+        self.client = core_client or CoreWorkerClient(
             worker_id="shell_heavy",
             role="shell",
             topics=["policy", "agent", "shell", "budget", "audit", "decisions", "config"],
@@ -425,7 +432,8 @@ class DesktopShellRunner:
         with self._lock:
             if self._inspector_thread is not None and self._inspector_thread.is_alive():
                 return
-            runner = NativeRegionInspectorOverlay(env=self.env)
+            shared_client = self.client if hasattr(self.client, "container") else None
+            runner = NativeRegionInspectorOverlay(env=self.env, core_client=shared_client)
             self._inspector_runner = runner
             t = threading.Thread(target=runner.run, name="ZeroNoiseRegionInspector", daemon=True)
             self._inspector_thread = t
@@ -670,4 +678,5 @@ class DesktopShellRunner:
             for hwnd in self._border_hwnds:
                 USER32.DestroyWindow(wintypes.HWND(hwnd))
             self._border_hwnds.clear()
-            self.client.close()
+            if self._owns_client:
+                self.client.close()

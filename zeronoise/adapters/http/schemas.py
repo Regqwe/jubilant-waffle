@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from zeronoise.core.domain.models import BBox, Decision, Observation, OverlaySpec, RuleKind
+from zeronoise.core.domain.models import BBox, Decision, Observation, RuleKind
 
 
 class BBoxDTO(BaseModel):
@@ -139,41 +139,6 @@ class PolicyPatchDTO(BaseModel):
     engines: dict[str, EngineProfilePatchDTO] | None = None
 
 
-class OverlayObjectCreateDTO(BaseModel):
-    id: str | None = None
-    kind: Literal["mask", "card", "badge", "rect", "hud"] = "card"
-    target_hwnd: int = 0
-    x: int = 40
-    y: int = 40
-    w: int = 320
-    h: int = 96
-    title: str = "Объект ZeroNoise"
-    body: str = ""
-    color: str = "#0f172a"
-    accent: str = "#38bdf8"
-    opacity: float = 0.94
-    click_through: bool = True
-    ttl_sec: float = 30.0
-
-    def to_domain(self) -> OverlaySpec:
-        return OverlaySpec(
-            id=self.id,
-            kind=self.kind,
-            target_hwnd=self.target_hwnd,
-            x=self.x,
-            y=self.y,
-            w=self.w,
-            h=self.h,
-            title=self.title,
-            body=self.body,
-            color=self.color,
-            accent=self.accent,
-            opacity=self.opacity,
-            click_through=self.click_through,
-            ttl_sec=self.ttl_sec,
-        )
-
-
 class WorkerRegisterDTO(BaseModel):
     worker_id: str
     role: str = "worker"
@@ -216,20 +181,11 @@ class AgentConfigPatchDTO(BaseModel):
     pet_collapsed: bool | None = None
 
 
-class AgentChatRequestDTO(BaseModel):
-    message: str
-
-
-class AgentMemoryUpdateDTO(BaseModel):
-    content: str
-
-
 class WindowsConfigPatchDTO(BaseModel):
     uia_allowed_processes: list[str] | None = None
     uia_scan_interval_ms: int | None = None
     dhash_hamming_threshold: int | None = None
     event_debounce_ms: int | None = None
-    ocr_enabled: bool | None = None
     vision_fallback_enabled: bool | None = None
     notifications_mode: Literal["off", "reactive", "quiet_gateway"] | None = None
     notifications_critical_apps: list[str] | None = None
@@ -254,20 +210,6 @@ class BudgetConfigPatchDTO(BaseModel):
     max_heartbeat_context_tokens: int | None = None
     cloud_embeddings_on_live_path: bool | None = None
     force_heartbeat_thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"] | None = None
-
-
-class FalsePositiveRunDTO(BaseModel):
-    limit: int = 150
-    min_risk: float = 0.25
-    include_resolved: bool = False
-    use_ai: bool = False
-
-
-class FalsePositiveResolveDTO(BaseModel):
-    event_id: int
-    resolution: Literal["whitelist_domain", "disable_rule", "confirm_block"]
-    rule_id: int | None = None
-    extra_event_ids: list[int] = Field(default_factory=list)
 
 
 class HygieneActionDTO(BaseModel):
@@ -309,42 +251,6 @@ class InspectionSampleCreateDTO(BaseModel):
 
 class InspectionSampleNoteDTO(BaseModel):
     note: str = ""
-
-
-class InspectorAnalyzeDTO(BaseModel):
-    sample_ids: list[int] | None = None
-    user_goal: str = ""
-    auto_apply: bool = False
-
-
-class GoalSynthesizeDTO(BaseModel):
-    goal: str
-    auto_apply: bool = False
-    update_policy_topics: bool = False
-
-
-class BlockingGenerateDTO(BaseModel):
-    description: str = ""
-    auto_apply: bool = True
-    use_picked_samples: bool = True
-    abstract_enabled: bool = True
-    sample_scopes: dict[int, Literal["messages", "region"]] = Field(default_factory=dict)
-
-
-class BlockingPreviewDTO(BaseModel):
-    description: str = ""
-    use_picked_samples: bool = True
-    abstract_enabled: bool = True
-    sample_scopes: dict[int, Literal["messages", "region"]] = Field(default_factory=dict)
-
-
-class BlockingApplyPlanDTO(BaseModel):
-    rules: list[dict[str, Any]] = Field(default_factory=list)
-    description: str = ""
-    abstract_enabled: bool = True
-    blocked_categories: list[str] = Field(default_factory=list)
-    allowed_topics: list[str] = Field(default_factory=list)
-    mark_sample_ids: list[int] = Field(default_factory=list)
 
 
 class AbstractTestDTO(BaseModel):

@@ -6,7 +6,6 @@
   let ws = null;
 
   let activeTab = "blocking";
-  let auditViewMode = "all";
   let refreshInFlight = false;
   let currentMode = "focus";
   let currentCensorMode = "strict_hide";
@@ -16,12 +15,9 @@
 
   let cachedLogEntries = [];
   let cachedRules = [];
-  let cachedProposals = [];
   let cachedSamples = [];
-  let cachedFpCandidates = [];
   let cachedBlockedItems = [];
   let sampleScopes = {};
-  let lastPreviewPlan = null;
   let loadedMaskPhotoSig = null;
 
   let lastStatusSnapshot = null;
@@ -90,6 +86,15 @@
     }
     box.textContent = msg;
     box.classList.remove("hidden");
+  }
+
+  function showBanner(boxId, text, ok = true) {
+    const box = document.getElementById(boxId);
+    if (!box) return;
+    box.replaceChildren();
+    box.classList.remove("hidden", "ok-banner", "err-banner");
+    box.classList.add(ok ? "ok-banner" : "err-banner");
+    box.appendChild(el("div", "", text));
   }
 
   function setFieldIfIdle(id, value) {
@@ -295,6 +300,50 @@
     if (cfg.max_vision_crops_per_day !== undefined) setFieldIfIdle("cfgMaxVision", cfg.max_vision_crops_per_day);
   }
 
+  function renderModelsRouter(modelsData) {
+    const stagesLine = document.getElementById("pipelineStagesLine");
+    const list = document.getElementById("modelsRouterList");
+    if (!list) return;
+    const stages = Array.isArray(modelsData && modelsData.stages) ? modelsData.stages : [];
+    if (stagesLine) {
+      stagesLine.textContent = stages.length ? stages.join(" → ") : "—";
+    }
+    list.replaceChildren();
+    const models = Array.isArray(modelsData && modelsData.models) ? modelsData.models : [];
+    if (!models.length) {
+      list.appendChild(el("div", "muted", "Модели не зарегистрированы."));
+      return;
+    }
+    for (const m of models) {
+      const row = el("div", "list-item");
+      const col = el("div", "rule-text-col");
+      const head = el("div", "preview-title");
+      const kindCls = m.kind === "llm" || m.kind === "decision" ? "messages" : m.kind === "ocr" ? "region" : "";
+      head.appendChild(el("span", `scope-pill ${kindCls}`, String(m.kind || "").toUpperCase()));
+      const extraTag = m.kind === "ocr" ? (m.is_local ? " [local]" : " [cloud]") : "";
+      head.appendChild(document.createTextNode(`${m.provider}${extraTag}${m.active ? " (активен)" : ""}`));
+      head.appendChild(
+        el("span", m.configured ? "scope-pill messages" : "risk-pill", m.configured ? "готов" : "нет ключа")
+      );
+      col.appendChild(head);
+
+      const tel = m.telemetry || {};
+      const calls = Number(tel.calls || 0);
+      const errs = Number(tel.errors || 0);
+      const avgMs = Number(tel.avg_latency_ms || 0);
+      const tokIn = Number(tel.total_input_tokens || 0);
+      const tokOut = Number(tel.total_output_tokens || 0);
+      const parts = [`вызовов: ${calls}`, `ошибок: ${errs}`];
+      if (calls > 0) parts.push(`средн.: ${avgMs.toFixed(1)} мс`);
+      if (tokIn || tokOut) parts.push(`токены: ${tokIn}/${tokOut}`);
+      if (tel.last_error) parts.push(`посл. ошибка: ${String(tel.last_error).slice(0, 80)}`);
+      col.appendChild(el("div", "muted", parts.join(" · ")));
+
+      row.appendChild(col);
+      list.appendChild(row);
+    }
+  }
+
   function defaultScopeForSample(s) {
     const proc = String(s.process_name || "").toLowerCase();
     const titleLow = String(s.window_title || "").toLowerCase();
@@ -376,8 +425,6 @@
       msgSpan.appendChild(el("span", "dup-pill", `×${entry._count}`));
     }
     row.appendChild(msgSpan);
-    entry._rowEl = row;
-    entry._msgEl = msgSpan;
     return row;
   }
 
@@ -476,17 +523,49 @@
       const label = s.uia_name || s.uia_control_type || "блок";
       metaCol.appendChild(el("div", "muted", `${label} (${s.pixel_w}×${s.pixel_h})`));
 
+      const btnRow = el("div", "btn-row");
       const scopeBtn = el(
         "button",
         `btn-sm sample-scope-btn ${curScope === "messages" ? "ok-active" : "warn-active"}`,
-        curScope === "messages" ? "Режим: Сообщения внутри" : "Режим: Весь блок"
+        curScope === "messages" ? "Сообщения" : "Весь блок"
       );
       scopeBtn.type = "button";
       scopeBtn.addEventListener("click", () => {
         sampleScopes[s.id] = sampleScopes[s.id] === "messages" ? "region" : "messages";
         renderSamples(cachedSamples);
       });
-      metaCol.appendChild(scopeBtn);
+
+      const addRegionBtn = el("button", "btn-sm primary", "В правило");
+      addRegionBtn.type = "button";
+      addRegionBtn.addEventListener("click", withBusy(addRegionBtn, async () => {
+        markLocalAction();
+        const scope = sampleScopes[s.id] || "region";
+        const payload = {
+          process: s.process_name || "",
+          title_contains: "",
+          rx: Number(s.rx || 0),
+          ry: Number(s.ry || 0),
+          rw: Number(s.rw || 0),
+          rh: Number(s.rh || 0),
+          scope,
+          label: (s.uia_name || s.uia_control_type || "область").slice(0, 60),
+        };
+        await api("/api/rules", {
+          method: "POST",
+          body: JSON.stringify({
+            kind: "blocked_window_region",
+            value: JSON.stringify(payload),
+            origin: "user",
+            confidence: 1.0,
+            reason: `Выбрано инспектором (${scope})`,
+          }),
+        });
+        showBanner("policySaveResultBox", `Правило области для ${s.process_name} добавлено.`, true);
+        await refreshRules();
+      }));
+
+      btnRow.append(scopeBtn, addRegionBtn);
+      metaCol.appendChild(btnRow);
 
       const btnDel = el("button", "btn-sm danger", "×");
       btnDel.type = "button";
@@ -507,144 +586,16 @@
     }
   }
 
-  function renderPlanPreview(plan) {
-    lastPreviewPlan = plan;
-    const box = document.getElementById("planPreviewBox");
-    if (!box) return;
-    box.replaceChildren();
-    box.classList.remove("hidden");
-
-    const hdr = el("div", "row-between");
-    hdr.appendChild(el("strong", "", plan.summary || "План блокировки (предпросмотр)"));
-    const closeBtn = el("button", "btn-sm", "Скрыть");
-    closeBtn.type = "button";
-    closeBtn.addEventListener("click", () => box.classList.add("hidden"));
-    hdr.appendChild(closeBtn);
-    box.appendChild(hdr);
-
-    const abs = plan.abstract_filter || {};
-    if (abs.enabled) {
-      const cats = (abs.blocked_categories || []).join(", ");
-      const absTxt = abs.prompt
-        ? `Абстрактный фильтр ИИ: «${abs.prompt}»` + (cats ? ` · категории: ${cats}` : "")
-        : `Абстрактные категории: ${cats}`;
-      box.appendChild(el("div", "muted", absTxt));
-    }
-
-    const planned = Array.isArray(plan.planned_rules) ? plan.planned_rules : [];
-    const checkboxes = [];
-    if (!planned.length) {
-      box.appendChild(el("div", "muted", "Новых правил к добавлению не требуется (достаточно абстрактного фильтра или правила уже активны)."));
-    } else {
-      for (let i = 0; i < planned.length; i += 1) {
-        const item = planned[i];
-        const human = item.human || {};
-        const dry = item.dry_run || {};
-        const row = el("div", "preview-item");
-        const chk = document.createElement("input");
-        chk.type = "checkbox";
-        chk.checked = true;
-        checkboxes.push({ chk, item });
-
-        const body = el("div", "preview-body");
-        const titleRow = el("div", "preview-title");
-        const scopeCls = human.scope === "messages" ? "messages" : human.scope === "region" ? "region" : "";
-        titleRow.appendChild(el("span", `scope-pill ${scopeCls}`, human.badge || item.kind));
-        titleRow.appendChild(document.createTextNode(human.title || `${item.kind}: ${item.value}`));
-        if (dry.fp_warning) {
-          titleRow.appendChild(el("span", "risk-pill high", "Риск ложного срабатывания"));
-        }
-        body.appendChild(titleRow);
-        if (human.detail) body.appendChild(el("div", "muted", human.detail));
-        const examples = Array.isArray(item.matched_sample_texts) ? item.matched_sample_texts : [];
-        if (examples.length) {
-          body.appendChild(el("div", "muted", `Примеры совпадений: ${examples.slice(0, 2).join(" | ")}`));
-        }
-        row.append(chk, body);
-        box.appendChild(row);
-      }
-    }
-
-    const foot = el("div", "row-end");
-    const applyBtn = el("button", "btn-sm primary", "Применить выбранные");
-    applyBtn.type = "button";
-    applyBtn.addEventListener("click", withBusy(applyBtn, async () => {
-      markLocalAction();
-      const selected = checkboxes.filter((x) => x.chk.checked).map((x) => x.item);
-      const res = await api("/api/blocking/apply-plan", {
-        method: "POST",
-        body: JSON.stringify({
-          rules: selected.map((s) => ({ kind: s.kind, value: s.value, confidence: s.confidence, reason: s.reason })),
-          description: plan.description || "",
-          abstract_enabled: document.getElementById("chkAbstractEnabled").checked,
-          blocked_categories: plan.blocked_categories_add || [],
-          allowed_topics: plan.allowed_topics_add || [],
-          mark_sample_ids: plan.sample_ids || [],
-        }),
-      });
-      box.classList.add("hidden");
-      renderGenerateResult(res);
-      await Promise.all([refreshRules(), refreshSamples()]);
-    }));
-    foot.appendChild(applyBtn);
-    box.appendChild(foot);
-  }
-
-  function renderBlockedRecent(data) {
-    cachedBlockedItems = Array.isArray(data && data.items) ? data.items : [];
-    if (auditViewMode === "all") {
-      renderAuditOrBlockedList();
-    }
-  }
-
-  function renderRulesAndProposals(rules, proposals) {
+  function renderRules(rules) {
     cachedRules = Array.isArray(rules) ? rules : [];
-    cachedProposals = Array.isArray(proposals) ? proposals : [];
     const list = document.getElementById("rulesList");
     if (!list) return;
     list.replaceChildren();
-    const pending = cachedProposals.filter((p) => p.status === "pending");
-    document.getElementById("rulesCountBadge").textContent = String(cachedRules.length + pending.length);
+    document.getElementById("rulesCountBadge").textContent = String(cachedRules.length);
 
-    if (!cachedRules.length && !pending.length) {
-      list.appendChild(el("div", "muted", "Правил пока нет. Опишите, что скрыть, или выберите блоки и нажмите «Прочитать» / «Сгенерировать»."));
+    if (!cachedRules.length) {
+      list.appendChild(el("div", "muted", "Правил пока нет. Добавьте правило выше или выберите область через «Исследование»."));
       return;
-    }
-
-    for (const p of pending.slice(0, 15)) {
-      const row = el("div", "list-item");
-      row.appendChild(el("div", "list-main", `[черновик] ${p.rule_kind}: ${p.rule_value} — ${p.reason}`));
-      const acts = el("div", "list-actions");
-      const bOk = el("button", "btn-sm primary", "Применить");
-      bOk.type = "button";
-      bOk.addEventListener("click", async () => {
-        markLocalAction();
-        cachedProposals = cachedProposals.filter((x) => x.id !== p.id);
-        renderRulesAndProposals(cachedRules, cachedProposals);
-        try {
-          await api(`/api/proposals/${p.id}/apply`, { method: "POST" });
-          await refreshRules();
-        } catch (err) {
-          showError(err.message);
-          await refreshRules();
-        }
-      });
-      const bNo = el("button", "btn-sm danger", "Откл.");
-      bNo.type = "button";
-      bNo.addEventListener("click", async () => {
-        markLocalAction();
-        cachedProposals = cachedProposals.filter((x) => x.id !== p.id);
-        renderRulesAndProposals(cachedRules, cachedProposals);
-        try {
-          await api(`/api/proposals/${p.id}/reject`, { method: "POST" });
-        } catch (err) {
-          showError(err.message);
-          await refreshRules();
-        }
-      });
-      acts.append(bOk, bNo);
-      row.appendChild(acts);
-      list.appendChild(row);
     }
 
     for (const r of cachedRules) {
@@ -670,7 +621,7 @@
         markLocalAction();
         const nextEnabled = !r.enabled;
         cachedRules = cachedRules.map((x) => (x.id === r.id ? { ...x, enabled: nextEnabled } : x));
-        renderRulesAndProposals(cachedRules, cachedProposals);
+        renderRules(cachedRules);
         try {
           await api(`/api/rules/${r.id}`, {
             method: "PATCH",
@@ -686,7 +637,7 @@
       btnDel.addEventListener("click", async () => {
         markLocalAction();
         cachedRules = cachedRules.filter((x) => x.id !== r.id);
-        renderRulesAndProposals(cachedRules, cachedProposals);
+        renderRules(cachedRules);
         try {
           await api(`/api/rules/${r.id}`, { method: "DELETE" });
         } catch (err) {
@@ -700,79 +651,23 @@
     }
   }
 
-  function renderGenerateResult(data) {
-    const box = document.getElementById("generateResultBox");
-    if (!box) return;
-    box.replaceChildren();
-    const props = Array.isArray(data.proposals) ? data.proposals : [];
-    const dryRuns = Array.isArray(data.dry_run) ? data.dry_run : [];
-    const applied = props.filter((p) => p.status === "applied").length;
-    const pending = props.filter((p) => p.status === "pending").length;
-    const policyUpdated = Boolean(data.policy_updated);
-
-    box.classList.remove("hidden", "err-banner", "ok-banner");
-    box.classList.add(applied > 0 || pending > 0 || policyUpdated ? "ok-banner" : "err-banner");
-    box.appendChild(el("div", "", data.summary || "Правила готовы."));
-
-    if (applied > 0) {
-      box.appendChild(el("div", "", `Применено правил: ${applied} — уже активно.`));
-    } else if (pending > 0) {
-      box.appendChild(el("div", "", `Создано черновиков: ${pending} — нажмите «Применить» ниже в списке правил.`));
-    } else if (policyUpdated) {
-      box.appendChild(el("div", "", "Абстрактная политика ИИ обновлена и активна."));
-    } else {
-      box.appendChild(el("div", "", "Новых правил не добавлено (правила уже есть или области не распознаны)."));
-    }
-
-    for (let i = 0; i < Math.min(props.length, 8); i += 1) {
-      const p = props[i];
-      const d = dryRuns[i] || {};
-      const titleTxt = (p.human && p.human.title) || `${p.rule_kind}: ${p.rule_value}`;
-      const warn = d.fp_warning ? " [ВНИМАНИЕ: возможно ложное срабатывание]" : "";
-      box.appendChild(el("div", "muted", `• [${p.status}] ${titleTxt}${warn}`));
-    }
-  }
-
-  function renderFalsePositives(auditData) {
-    cachedFpCandidates = Array.isArray(auditData && auditData.candidates) ? auditData.candidates : [];
-    if (auditViewMode === "fp") {
-      renderAuditOrBlockedList();
-    }
-  }
-
-  function renderAuditOrBlockedList() {
+  function renderBlockedRecent(data) {
+    cachedBlockedItems = Array.isArray(data && data.items) ? data.items : [];
     const list = document.getElementById("fpAuditList");
     if (!list) return;
     list.replaceChildren();
+    document.getElementById("fpCountBadge").textContent = String(cachedBlockedItems.length);
 
-    const btnAll = document.getElementById("btnAuditModeAll");
-    const btnFp = document.getElementById("btnAuditModeFp");
-    if (btnAll) btnAll.classList.toggle("active", auditViewMode === "all");
-    if (btnFp) btnFp.classList.toggle("active", auditViewMode === "fp");
-
-    const items = auditViewMode === "fp" ? cachedFpCandidates : cachedBlockedItems;
-    document.getElementById("fpCountBadge").textContent = String(items.length);
-
-    if (!items.length) {
-      list.appendChild(
-        el(
-          "div",
-          "muted",
-          auditViewMode === "fp" ? "Подозрительных блокировок не найдено." : "Пока ничего не заблокировано."
-        )
-      );
+    if (!cachedBlockedItems.length) {
+      list.appendChild(el("div", "muted", "Пока ничего не заблокировано."));
       return;
     }
 
-    for (const c of items.slice(0, 30)) {
+    for (const c of cachedBlockedItems.slice(0, 30)) {
       const row = el("div", "list-item");
       const main = el("div", "list-main");
       const head = el("div", "preview-title");
-      if (auditViewMode === "fp" && c.fp_risk_score !== undefined) {
-        head.appendChild(el("span", c.fp_risk_score >= 0.65 ? "risk-pill high" : "risk-pill", `${Math.round(c.fp_risk_score * 100)}%`));
-      } else {
-        head.appendChild(el("span", "scope-pill", c.category || c.action || "BLOCK"));
-      }
+      head.appendChild(el("span", "scope-pill", c.category || c.action || "BLOCK"));
       const appDom = c.app_or_domain || c.source || "ZeroNoise";
       const titleTxt = c.title && c.title !== appDom ? `${appDom}: ${c.title}` : appDom;
       head.appendChild(document.createTextNode(titleTxt));
@@ -795,17 +690,18 @@
       bAllow.type = "button";
       bAllow.addEventListener("click", async () => {
         markLocalAction();
-        cachedFpCandidates = cachedFpCandidates.filter((x) => x.event_id !== c.event_id);
         cachedBlockedItems = cachedBlockedItems.filter((x) => x.event_id !== c.event_id);
-        renderAuditOrBlockedList();
+        renderBlockedRecent({ items: cachedBlockedItems });
         try {
           if (isDomain) {
-            await api("/api/audit/false-positives/resolve", {
+            await api("/api/rules", {
               method: "POST",
               body: JSON.stringify({
-                event_id: c.event_id,
-                extra_event_ids: c.similar_event_ids || [],
-                resolution: "whitelist_domain",
+                kind: "allowed_domain",
+                value: appDom,
+                origin: "user",
+                confidence: 1.0,
+                reason: "Разрешено из списка блокировок",
               }),
             });
             refreshRules().catch(() => {});
@@ -821,7 +717,7 @@
           }
         } catch (err) {
           showError(err.message);
-          await Promise.all([refreshBlockedRecent(), refreshAudit()]);
+          await refreshBlockedRecent();
         }
       });
       acts.appendChild(bAllow);
@@ -845,28 +741,6 @@
       }));
       acts.appendChild(bRecheck);
 
-      const bOk = el("button", "btn-sm", "Ок");
-      bOk.type = "button";
-      bOk.addEventListener("click", async () => {
-        markLocalAction();
-        cachedFpCandidates = cachedFpCandidates.filter((x) => x.event_id !== c.event_id);
-        cachedBlockedItems = cachedBlockedItems.filter((x) => x.event_id !== c.event_id);
-        renderAuditOrBlockedList();
-        try {
-          await api("/api/audit/false-positives/resolve", {
-            method: "POST",
-            body: JSON.stringify({
-              event_id: c.event_id,
-              extra_event_ids: c.similar_event_ids || [],
-              resolution: "confirm_block",
-            }),
-          });
-        } catch (err) {
-          showError(err.message);
-          await Promise.all([refreshBlockedRecent(), refreshAudit()]);
-        }
-      });
-      acts.appendChild(bOk);
       row.append(main, acts);
       list.appendChild(row);
     }
@@ -937,8 +811,8 @@
   }
 
   async function refreshRules() {
-    const [rules, proposals] = await Promise.all([api("/api/rules"), api("/api/proposals")]);
-    renderRulesAndProposals(rules.rules || [], proposals.proposals || []);
+    const rules = await api("/api/rules");
+    renderRules(rules.rules || []);
   }
 
   async function refreshSamples() {
@@ -949,11 +823,6 @@
   async function refreshBlockedRecent() {
     const data = await api("/api/blocked/recent?limit=40&dedup=true");
     renderBlockedRecent(data);
-  }
-
-  async function refreshAudit() {
-    const fpAudit = await api("/api/audit/false-positives");
-    renderFalsePositives(fpAudit);
   }
 
   async function refreshNetwork() {
@@ -968,8 +837,13 @@
   }
 
   async function refreshBudgetAndRuntime() {
-    const [budget, runtimeData] = await Promise.all([api("/api/budget"), api("/api/runtime")]);
+    const [budget, runtimeData, modelsData] = await Promise.all([
+      api("/api/budget"),
+      api("/api/runtime"),
+      api("/api/models"),
+    ]);
     renderBudgetAndFunnel(lastStatusSnapshot && lastStatusSnapshot.funnel, budget);
+    renderModelsRouter(modelsData);
     renderHeaderState();
     const rt = (runtimeData && runtimeData.runtime) || {};
     setFieldIfIdle("cfgOpenaiBaseUrl", rt.openai_base_url || "");
@@ -988,7 +862,7 @@
         refreshBudgetAndRuntime(),
       ]);
       if (activeTab === "logs") {
-        await Promise.all([refreshLogs(), refreshAudit()]);
+        await refreshLogs();
       }
     } catch (err) {
       document.getElementById("hubDot").classList.remove("online");
@@ -1010,7 +884,7 @@
       document.getElementById(paneId).classList.toggle("active", k === tab);
     }
     if (tab === "logs") {
-      Promise.all([refreshLogs(), refreshBlockedRecent(), refreshAudit(), refreshNetwork()]).catch((e) => showError(e.message));
+      Promise.all([refreshLogs(), refreshBlockedRecent(), refreshNetwork()]).catch((e) => showError(e.message));
     } else if (tab === "settings") {
       refreshBudgetAndRuntime().catch((e) => showError(e.message));
     }
@@ -1080,12 +954,6 @@
       if (etype === "decision.blocked" || etype === "event.blocked") {
         if (activeTab === "logs") {
           scheduleScoped("blocked_recent", refreshBlockedRecent, 320);
-        }
-        return;
-      }
-      if (etype === "audit.fp_updated" || etype === "audit.fp_resolved") {
-        if (activeTab === "logs" && Date.now() >= recentLocalActionUntil) {
-          scheduleScoped("audit", refreshAudit, 250);
         }
         return;
       }
@@ -1320,6 +1188,17 @@
     await api("/api/windows/mask-image", { method: "DELETE" });
   });
 
+  const btnSaveAbstractPrompt = document.getElementById("btnSaveAbstractPrompt");
+  btnSaveAbstractPrompt.addEventListener("click", withBusy(btnSaveAbstractPrompt, async () => {
+    markLocalAction();
+    const promptVal = document.getElementById("blockDescriptionInput").value.trim();
+    await api("/api/policy", {
+      method: "PUT",
+      body: JSON.stringify({ custom_prompt: promptVal }),
+    });
+    showBanner("policySaveResultBox", promptVal ? "Инструкция ИИ сохранена и активна." : "Инструкция ИИ очищена.", true);
+  }));
+
   document.getElementById("btnToggleExplore").addEventListener("click", async () => {
     markLocalAction();
     const next = !exploreActive;
@@ -1338,45 +1217,9 @@
     markLocalAction();
     sampleScopes = {};
     renderSamples([]);
-    document.getElementById("generateResultBox").classList.add("hidden");
-    document.getElementById("planPreviewBox").classList.add("hidden");
+    document.getElementById("policySaveResultBox").classList.add("hidden");
     await api("/api/inspector/samples", { method: "DELETE" });
   });
-
-  const btnPreviewPlan = document.getElementById("btnPreviewPlan");
-  btnPreviewPlan.addEventListener("click", withBusy(btnPreviewPlan, async () => {
-    const data = await api("/api/blocking/preview", {
-      method: "POST",
-      body: JSON.stringify({
-        description: document.getElementById("blockDescriptionInput").value.trim(),
-        use_picked_samples: true,
-        abstract_enabled: document.getElementById("chkAbstractEnabled").checked,
-        sample_scopes: sampleScopes,
-      }),
-    });
-    renderPlanPreview(data);
-  }));
-
-  const btnGenerate = document.getElementById("btnGenerate");
-  btnGenerate.addEventListener("click", withBusy(btnGenerate, async () => {
-    markLocalAction(700);
-    const description = document.getElementById("blockDescriptionInput").value.trim();
-    const autoApply = document.getElementById("chkAutoApply").checked;
-    const abstractEnabled = document.getElementById("chkAbstractEnabled").checked;
-    const data = await api("/api/blocking/generate", {
-      method: "POST",
-      body: JSON.stringify({
-        description,
-        auto_apply: autoApply,
-        use_picked_samples: true,
-        abstract_enabled: abstractEnabled,
-        sample_scopes: sampleScopes,
-      }),
-    });
-    document.getElementById("planPreviewBox").classList.add("hidden");
-    renderGenerateResult(data);
-    await Promise.all([refreshRules(), refreshSamples()]);
-  }));
 
   const btnTestAbstract = document.getElementById("btnTestAbstract");
   btnTestAbstract.addEventListener("click", withBusy(btnTestAbstract, async () => {
@@ -1403,22 +1246,35 @@
     }
   }));
 
-  document.getElementById("btnAuditModeAll").addEventListener("click", () => {
-    auditViewMode = "all";
-    renderAuditOrBlockedList();
-    refreshBlockedRecent().catch((e) => showError(e.message));
-  });
-
-  document.getElementById("btnAuditModeFp").addEventListener("click", () => {
-    auditViewMode = "fp";
-    renderAuditOrBlockedList();
-    refreshAudit().catch((e) => showError(e.message));
-  });
+  const btnAddRule = document.getElementById("btnAddRule");
+  btnAddRule.addEventListener("click", withBusy(btnAddRule, async () => {
+    const kind = document.getElementById("ruleKindSelect").value;
+    const valInput = document.getElementById("ruleValueInput");
+    const val = valInput.value.trim();
+    if (!val) return;
+    markLocalAction();
+    await api("/api/rules", {
+      method: "POST",
+      body: JSON.stringify({
+        kind,
+        value: val,
+        origin: "user",
+        confidence: 1.0,
+        reason: "Добавлено вручную",
+      }),
+    });
+    valInput.value = "";
+    await refreshRules();
+  }));
 
   document.getElementById("btnClearAllRules").addEventListener("click", async () => {
     markLocalAction();
-    renderRulesAndProposals([], []);
+    renderRules([]);
     await api("/api/rules", { method: "DELETE" });
+  });
+
+  document.getElementById("btnRefreshBlocked").addEventListener("click", () => {
+    refreshBlockedRecent().catch((e) => showError(e.message));
   });
 
   document.getElementById("btnNetCaInstall").addEventListener("click", async () => {
@@ -1454,16 +1310,6 @@
     await api("/api/logs", { method: "DELETE" });
   });
 
-  const btnAuditLocal = document.getElementById("btnAuditLocal");
-  btnAuditLocal.addEventListener("click", withBusy(btnAuditLocal, async () => {
-    const data = await api("/api/audit/false-positives/run", {
-      method: "POST",
-      body: JSON.stringify({ use_ai: false }),
-    });
-    auditViewMode = "fp";
-    renderFalsePositives(data);
-  }));
-
   document.getElementById("btnSaveEngineKey").addEventListener("click", async () => {
     const provider = document.getElementById("cfgKeyProvider").value;
     const key = document.getElementById("engineKeyInput").value.trim();
@@ -1472,7 +1318,7 @@
       body: JSON.stringify({ provider, api_key: key }),
     });
     document.getElementById("engineKeyInput").value = "";
-    await refreshCore();
+    await Promise.all([refreshCore(), refreshBudgetAndRuntime()]);
     if (key) await runKeyTest("");
   });
 
@@ -1488,7 +1334,7 @@
       body: JSON.stringify({ provider, api_key: "" }),
     });
     document.getElementById("engineKeyTestBox").classList.add("hidden");
-    await refreshCore();
+    await Promise.all([refreshCore(), refreshBudgetAndRuntime()]);
   });
 
   document.getElementById("btnSaveEngineCfg").addEventListener("click", async () => {
@@ -1509,7 +1355,7 @@
       method: "PUT",
       body: JSON.stringify({ active_engine: activeEngine, engines: { [activeEngine]: profilePatch } }),
     });
-    await refreshCore();
+    await Promise.all([refreshCore(), refreshBudgetAndRuntime()]);
   });
 
   document.getElementById("btnSaveBudgetCfg").addEventListener("click", async () => {

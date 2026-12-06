@@ -298,7 +298,6 @@ class WindowsConfig(BaseModel):
     uia_scan_interval_ms: int = Field(ge=200)
     dhash_hamming_threshold: int = Field(ge=0, le=32)
     event_debounce_ms: int = Field(ge=200)
-    ocr_enabled: bool
     vision_fallback_enabled: bool
     notifications_mode: NotificationMode
     notifications_critical_apps: list[str]
@@ -436,7 +435,13 @@ class ConfigManager:
         self._defaults_path = self._env.resolved_defaults_path()
         self._user_config_path = self._env.resolved_user_config_path()
         self._user_overrides: dict[str, Any] = {}
+        self._policy_revision: int = 0
         self._config = self._load_locked()
+
+    @property
+    def policy_revision(self) -> int:
+        with self._lock:
+            return self._policy_revision
 
     @property
     def env(self) -> EnvOverrides:
@@ -453,10 +458,6 @@ class ConfigManager:
     @property
     def user_config_path(self) -> Path:
         return self._user_config_path
-
-    @property
-    def agent_memory_dir(self) -> Path:
-        return Path(self._env.data_dir) / "agent_memory"
 
     def _load_locked(self) -> AppConfig:
         defaults_raw = _read_json_obj(self._defaults_path)
@@ -491,6 +492,7 @@ class ConfigManager:
     def reload(self) -> AppConfig:
         with self._lock:
             self._config = self._load_locked()
+            self._policy_revision += 1
             return self._config.model_copy(deep=True)
 
     def get(self) -> AppConfig:
@@ -538,6 +540,8 @@ class ConfigManager:
             self._save_overrides_locked(next_overrides)
             self._user_overrides = next_overrides
             self._config = validated
+            if section == "policy":
+                self._policy_revision += 1
             return self._config.model_copy(deep=True)
 
     def update_runtime(self, patch: dict[str, Any]) -> RuntimeConfig:

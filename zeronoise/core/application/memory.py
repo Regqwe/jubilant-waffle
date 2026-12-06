@@ -1,4 +1,4 @@
-"""Semantic vector memory and user feedback / undo application services."""
+"""Semantic vector memory and user feedback / undo application services backed by ModelRouter."""
 
 from __future__ import annotations
 
@@ -17,8 +17,7 @@ from zeronoise.core.domain.scoring import (
 )
 from zeronoise.core.ports import (
     DecisionCachePort,
-    EmbeddingEngine,
-    EngineRegistryPort,
+    ModelRouterPort,
     PolicyStorePort,
     VectorStorePort,
 )
@@ -28,22 +27,33 @@ if TYPE_CHECKING:
 
 
 class SemanticMemoryService:
-    """Manages topic seeds, user feedback vectors, and distilled AI examples."""
+    """Manages topic seeds, user feedback vectors, and distilled AI examples with dynamic embed_dim sync."""
 
     def __init__(self, vector_store: VectorStorePort, *, dim: int = 256) -> None:
         self.store = vector_store
-        self.dim = dim
+        self.dim = int(dim)
         self._lock = threading.RLock()
         self._records: list[VectorRecord] = []
         self._topic_fingerprint: str = self.store.get_meta("topic_seed_fingerprint", "")
         self.reload()
 
+    def ensure_dim(self, dim: int) -> None:
+        target = max(16, int(dim))
+        with self._lock:
+            if target == self.dim:
+                return
+            self.dim = target
+            self._topic_fingerprint = ""
+        self.reload()
+
     def reload(self) -> None:
-        rows = self.store.list_by_dim(self.dim)
+        with self._lock:
+            cur_dim = self.dim
+        rows = self.store.list_by_dim(cur_dim)
         loaded: list[VectorRecord] = []
         for row in rows:
             try:
-                vec = tuple(l2_normalize(unpack_vector(row["vector"], self.dim)))
+                vec = tuple(l2_normalize(unpack_vector(row["vector"], cur_dim)))
                 loaded.append(
                     VectorRecord(
                         id=int(row["id"]),
@@ -73,15 +83,17 @@ class SemanticMemoryService:
     ) -> int:
         norm_label = "BLOCK" if label.upper() == "BLOCK" else "ALLOW"
         norm_vec = l2_normalize(vec)
-        if len(norm_vec) != self.dim:
-            raise ValueError(f"Expected vector dim={self.dim}, got {len(norm_vec)}")
+        with self._lock:
+            if len(norm_vec) != self.dim:
+                self.dim = len(norm_vec)
+            cur_dim = self.dim
         vid = self.store.add(
             text=text,
             domain_or_app=domain_or_app,
             label=norm_label,
             weight=weight,
             origin=origin,
-            dim=self.dim,
+            dim=cur_dim,
             vector_blob=pack_vector(norm_vec),
         )
         rec = VectorRecord(
@@ -110,8 +122,9 @@ class SemanticMemoryService:
         *,
         policy: PolicyConfig,
         profile: EngineProfile,
-        engine: EmbeddingEngine,
+        model_router: ModelRouterPort,
     ) -> bool:
+        self.ensure_dim(profile.embed_dim)
         fp = policy.topic_fingerprint(profile.embed_model, profile.embed_dim)
         with self._lock:
             has_seeds = any(r.origin == "topic_seed" for r in self._records)
@@ -131,19 +144,19 @@ class SemanticMemoryService:
         if not seed_specs:
             return False
 
-        vectors = await engine.embed_batch(
+        emb_resp = await model_router.embed_batch(
             [txt for _, txt in seed_specs],
             model=profile.embed_model,
             dim=profile.embed_dim,
             task_type="CLASSIFICATION",
         )
-        if not vectors or len(vectors) != len(seed_specs):
+        if emb_resp is None or len(emb_resp.vectors) != len(seed_specs):
             return False
 
         self.store.delete_by_origin("topic_seed")
         new_recs: list[VectorRecord] = []
         now = time.time()
-        for (label, txt), vec in zip(seed_specs, vectors):
+        for (label, txt), vec in zip(seed_specs, emb_resp.vectors):
             norm_vec = l2_normalize(vec)
             vid = self.store.add(
                 text=txt,
@@ -194,7 +207,7 @@ class SemanticMemoryService:
 
 
 class FeedbackService:
-    """User feedback embedding and Undo use-cases backed by SemanticMemoryService."""
+    """User feedback embedding and Undo use-cases routed through ModelRouter."""
 
     def __init__(
         self,
@@ -202,12 +215,12 @@ class FeedbackService:
         policy_store: PolicyStorePort,
         cache: DecisionCachePort,
         semantic_service: SemanticMemoryService,
-        engines: EngineRegistryPort,
+        model_router: ModelRouterPort,
     ) -> None:
         self.policy_store = policy_store
         self.cache = cache
         self.semantic = semantic_service
-        self.engines = engines
+        self.model_router = model_router
 
     async def add_feedback(
         self,
@@ -223,9 +236,9 @@ class FeedbackService:
 
         policy = self.policy_store.get_policy()
         profile = policy.active_profile()
-        engine = self.engines.get(profile.provider)
+        self.semantic.ensure_dim(profile.embed_dim)
 
-        if not engine.is_configured():
+        if not self.model_router.is_configured("embedding"):
             return {
                 "status": "skipped_no_key",
                 "embedded": False,
@@ -236,14 +249,14 @@ class FeedbackService:
             }
 
         embed_text = f"{domain or app} | {clean_text}".strip(" |")
-        vecs = await engine.embed_batch(
+        emb_resp = await self.model_router.embed_batch(
             [embed_text],
             model=profile.embed_model,
             dim=profile.embed_dim,
             task_type="CLASSIFICATION",
         )
-        if not vecs:
-            tel = engine.telemetry_snapshot()
+        if emb_resp is None or not emb_resp.vectors:
+            tel = self.model_router.get_embedding().telemetry_snapshot()
             return {
                 "status": "embed_failed",
                 "embedded": False,
@@ -260,7 +273,7 @@ class FeedbackService:
             label=desired_action,
             weight=2.0,
             origin="user",
-            vec=vecs[0],
+            vec=emb_resp.vectors[0],
         )
         cleared = await asyncio.to_thread(self.cache.clear)
         return {

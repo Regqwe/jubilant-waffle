@@ -48,8 +48,6 @@ def _attach_parent_console_for_cli() -> None:
 
 
 def _setup_frozen_stdio(role: str, cfg_mgr: ConfigManager) -> None:
-    if role == "mcp-stdio":
-        return
     if sys.stdout is not None and sys.stderr is not None:
         return
     lp = log_file_path(role, cfg_mgr.data_dir)
@@ -111,6 +109,7 @@ def run_self_test() -> dict[str, Any]:
         "frozen": is_frozen(),
         "bundle_root": str(bundle_root()),
         "defaults_exists": resource_path("config", "defaults.json").exists(),
+        "prompts_yaml_exists": resource_path("config", "prompts.yaml").exists(),
         "shell_html_exists": resource_path("zeronoise", "adapters", "http", "shell", "index.html").exists(),
         "agent_js_exists": resource_path("zeronoise", "adapters", "network", "assets", "agent.js").exists(),
         "mitmproxy_importable": False,
@@ -144,7 +143,13 @@ def run_self_test() -> dict[str, Any]:
         bool(checks[k])
         for k in (
             "defaults_exists",
+            "prompts_yaml_exists",
             "shell_html_exists",
+        )
+    )
+    checks["network_ready"] = all(
+        bool(checks[k])
+        for k in (
             "agent_js_exists",
             "mitmproxy_importable",
             "mitmproxy_rs_importable",
@@ -182,7 +187,7 @@ def _run_launcher(args: argparse.Namespace, cfg_mgr: ConfigManager) -> int:
     import uvicorn
     from zeronoise.adapters.http.app import build_fastapi_app
     from zeronoise.adapters.windows.censor_overlay import LightCensorOverlayRenderer
-    from zeronoise.adapters.windows.system_workers import WindowsSensorWorker
+    from zeronoise.adapters.windows.inproc_client import InProcessCoreClient
     from zeronoise.bootstrap import build_container
 
     rt = cfg_mgr.get_runtime()
@@ -241,25 +246,52 @@ def _run_launcher(args: argparse.Namespace, cfg_mgr: ConfigManager) -> int:
         return 1
 
     censor_runner: LightCensorOverlayRenderer | None = None
-    sensors_runner: WindowsSensorWorker | None = None
+    sensors_runner: Any = None
     shell_runner: DesktopShellRunner | None = None
+    inproc_clients: list[InProcessCoreClient] = []
     worker_threads: list[threading.Thread] = []
 
     try:
         if not args.no_censor:
-            censor_runner = LightCensorOverlayRenderer(env=cfg_mgr.env)
+            censor_client = InProcessCoreClient(
+                container,
+                worker_id="censor_light",
+                role="overlay",
+                topics=["scene", "policy", "window", "rules", "proposals", "config"],
+            )
+            inproc_clients.append(censor_client)
+            censor_runner = LightCensorOverlayRenderer(
+                env=cfg_mgr.env,
+                core_client=censor_client,
+                enable_sensors=not args.no_sensors,
+            )
             t_c = threading.Thread(target=censor_runner.run, name="ZeroNoiseCensor", daemon=True)
             t_c.start()
             worker_threads.append(t_c)
+        elif not args.no_sensors:
+            from zeronoise.adapters.windows.system_workers import WindowsSensorWorker
 
-        if not args.no_sensors:
-            sensors_runner = WindowsSensorWorker(env=cfg_mgr.env)
+            sensors_client = InProcessCoreClient(
+                container,
+                worker_id="windows_sensors",
+                role="sensors",
+                topics=["policy", "config"],
+            )
+            inproc_clients.append(sensors_client)
+            sensors_runner = WindowsSensorWorker(env=cfg_mgr.env, client=sensors_client)
             t_s = threading.Thread(target=sensors_runner.run, name="ZeroNoiseSensors", daemon=True)
             t_s.start()
             worker_threads.append(t_s)
 
         if not args.no_shell:
-            shell_runner = DesktopShellRunner(env=cfg_mgr.env)
+            shell_client = InProcessCoreClient(
+                container,
+                worker_id="shell_heavy",
+                role="shell",
+                topics=["policy", "agent", "shell", "budget", "audit", "decisions", "config"],
+            )
+            inproc_clients.append(shell_client)
+            shell_runner = DesktopShellRunner(env=cfg_mgr.env, core_client=shell_client)
             t_sh = threading.Thread(target=shell_runner.run, name="ZeroNoiseShell", daemon=True)
             t_sh.start()
             worker_threads.append(t_sh)
@@ -299,6 +331,11 @@ def _run_launcher(args: argparse.Namespace, cfg_mgr: ConfigManager) -> int:
             pass
         for t in worker_threads:
             t.join(timeout=2.5)
+        for c in inproc_clients:
+            try:
+                c.close()
+            except Exception:
+                pass
         server.should_exit = True
         server_thread.join(timeout=4.0)
         release_single_instance_mutex(mutex_handle)
@@ -324,7 +361,6 @@ def main(argv: list[str] | None = None) -> int:
             "net-status",
             "net-ca-install",
             "net-ca-remove",
-            "mcp-stdio",
         ],
         default="launcher",
     )
@@ -404,11 +440,6 @@ def main(argv: list[str] | None = None) -> int:
             "net-ca-remove": "ca-remove",
         }
         return net_cli.main([cmd_map[args.role]])
-
-    if args.role == "mcp-stdio":
-        from zeronoise import mcp_stdio
-
-        return mcp_stdio.main()
 
     return 1
 

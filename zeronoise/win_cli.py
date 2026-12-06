@@ -1,11 +1,9 @@
-"""CLI for ZeroNoise Stage 3 (Desktop Shell, Light Censor, Sensors, HKCU Hygiene, Notifications, MCP)."""
+"""CLI for ZeroNoise Windows 11 workers (Desktop Shell, Light Censor, Sensors, Inspector, HKCU Hygiene)."""
 
 from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
-import sys
 
 from zeronoise.adapters.sqlite_store import SqliteDatabase, SqliteHygieneBackupRepo
 from zeronoise.adapters.windows.censor_overlay import LightCensorOverlayRenderer
@@ -14,14 +12,10 @@ from zeronoise.adapters.windows.region_inspector import NativeRegionInspectorOve
 from zeronoise.adapters.windows.system_workers import (
     HkcuRegistryAdapter,
     UiaComReader,
-    WinRtNotificationAdapter,
-    WinRtOcrAdapter,
     WindowsSensorWorker,
-    write_sparse_package_manifest,
 )
 from zeronoise.config import ConfigManager
 from zeronoise.core.application.windows_services import HygieneService
-from zeronoise.runtime_paths import worker_command
 
 
 def _build_hygiene(cfg_mgr: ConfigManager) -> tuple[SqliteDatabase, HygieneService]:
@@ -38,7 +32,7 @@ def _build_hygiene(cfg_mgr: ConfigManager) -> tuple[SqliteDatabase, HygieneServi
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m zeronoise.win_cli",
-        description="ZeroNoise Stage 3 Windows 11 CLI",
+        description="ZeroNoise Windows 11 CLI",
     )
     parser.add_argument(
         "command",
@@ -52,8 +46,6 @@ def main(argv: list[str] | None = None) -> int:
             "hygiene-apply",
             "hygiene-rollback",
             "notif-status",
-            "notif-manifest",
-            "mcp-config",
         ],
     )
     parser.add_argument("--risk", choices=["safe", "moderate"], default="safe")
@@ -106,41 +98,12 @@ def main(argv: list[str] | None = None) -> int:
             db.close()
         return 0
 
-    if args.command == "notif-status":
-        print(
-            json.dumps(
-                {
-                    "notifications": WinRtNotificationAdapter().status(),
-                    "uia_com_available": UiaComReader.check_available(),
-                    "winrt_ocr_available": WinRtOcrAdapter.check_available(),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return 0
-
-    if args.command == "notif-manifest":
-        out_dir = cfg_mgr.data_dir / "sparse_package"
-        print(json.dumps(write_sparse_package_manifest(out_dir, sys.executable), ensure_ascii=False, indent=2))
-        return 0
-
-    # mcp-config
-    rt = cfg_mgr.get_runtime()
-    mcp_cmd = worker_command("--role", "mcp-stdio", prefer_console=True)
+    # notif-status
     print(
         json.dumps(
             {
-                "mcpServers": {
-                    "zeronoise": {
-                        "command": mcp_cmd[0],
-                        "args": mcp_cmd[1:],
-                        "cwd": str(Path(__file__).resolve().parents[1]),
-                    }
-                },
-                "httpEndpoint": f"http://{rt.host}:{rt.port}/mcp",
-                "authHeader": "X-ZeroNoise-Token",
-                "dataDir": str(cfg_mgr.data_dir),
+                "notifications": {"available": False, "ingest_endpoint": "/api/notifications/ingest"},
+                "uia_com_available": UiaComReader.check_available(),
             },
             ensure_ascii=False,
             indent=2,

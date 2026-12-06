@@ -1,12 +1,11 @@
-"""Native Windows 11 workers: strictly-HKCU registry adapter, WinRT notifications/OCR, UIA v2 COM reader, and PrintWindow capturer."""
+"""Native Windows 11 workers: strictly-HKCU registry adapter, UIA v2 COM reader, and PrintWindow capturer."""
 
 from __future__ import annotations
 
+from collections import deque
 import ctypes
 from ctypes import wintypes
-import json
 import os
-from pathlib import Path
 import sys
 import threading
 import time
@@ -29,7 +28,7 @@ from zeronoise.adapters.windows.win32_common import (
     get_window_rect,
 )
 from zeronoise.config import EnvOverrides
-from zeronoise.core.domain.models import RegistrySnapshot, ToastNotification
+from zeronoise.core.domain.models import RegistrySnapshot
 from zeronoise.core.domain.windows import (
     compute_bgra_dhash64,
     hamming_distance64,
@@ -103,103 +102,13 @@ class HkcuRegistryAdapter:
             return False
 
 
-class WinRtNotificationAdapter:
-    """Inspects WinRT UserNotificationListener availability and generates Sparse Package manifests."""
-
-    _CLSID_CLASS = "Windows.UI.Notifications.Management.UserNotificationListener"
-    _IID_STATICS = "FF6123CF-4386-4AA3-B73D-B804E5B63B23"
-
-    def status(self) -> dict[str, Any]:
-        if sys.platform != "win32":
-            return {"available": False, "reason": "Windows-only"}
-        try:
-            cb = ctypes.windll.combase
-            cb.RoInitialize(1)
-            hstr = ctypes.c_void_p()
-            cb.WindowsCreateString.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
-            cb.WindowsDeleteString.argtypes = [ctypes.c_void_p]
-            cb.RoGetActivationFactory.argtypes = [
-                ctypes.c_void_p,
-                ctypes.POINTER(_GUID),
-                ctypes.POINTER(ctypes.c_void_p),
-            ]
-            cb.WindowsCreateString(self._CLSID_CLASS, len(self._CLSID_CLASS), ctypes.byref(hstr))
-            fac = ctypes.c_void_p()
-            iid = _to_guid(self._IID_STATICS)
-            hr = cb.RoGetActivationFactory(hstr, ctypes.byref(iid), ctypes.byref(fac))
-            if hstr.value:
-                cb.WindowsDeleteString(hstr)
-            if fac.value:
-                _release(fac)
-            return {
-                "available": hr == 0,
-                "winrt_factory_hr": hex(hr & 0xFFFFFFFF),
-                "sparse_package_note": (
-                    "Для чтения тостов из WinRT требуется Package Identity (Sparse Package с userNotificationListener). "
-                    "В неупакованном python.exe события можно слать через POST /api/notifications/ingest или после регистрации манифеста."
-                ),
-            }
-        except Exception as exc:
-            return {"available": False, "error": f"{type(exc).__name__}: {exc}"}
-
-    def fetch_recent(self, limit: int = 20) -> list[ToastNotification]:
-        # Runtime reads require Sparse Package identity; native listener worker uses /api/notifications/ingest when packaged.
-        return []
-
-    def remove_notification(self, native_id: int) -> bool:
-        return False
-
-
-def write_sparse_package_manifest(target_dir: Path, python_exe: str | None = None) -> dict[str, Any]:
-    """Writes an AppxManifest.xml template granting userNotificationListener via Sparse Package."""
-    target_dir = Path(target_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    exe = python_exe or sys.executable
-    manifest_path = target_dir / "AppxManifest.xml"
-    manifest = f"""<?xml version="1.0" encoding="utf-8"?>
-<Package
-  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
-  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
-  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
-  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
-  IgnorableNamespaces="uap uap3 rescap desktop6">
-  <Identity Name="ZeroNoise.DesktopHelper" Publisher="CN=ZeroNoiseLocal" Version="0.3.0.0" ProcessorArchitecture="x64" />
-  <Properties>
-    <DisplayName>ZeroNoise Helper</DisplayName>
-    <PublisherDisplayName>ZeroNoise Local</PublisherDisplayName>
-    <Description>ZeroNoise Windows 11 Notification &amp; Sensor Helper</Description>
-    <desktop6:AllowElevation>false</desktop6:AllowElevation>
-  </Properties>
-  <Dependencies>
-    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26200.0" />
-  </Dependencies>
-  <Applications>
-    <Application Id="ZeroNoiseApp" Executable="{Path(exe).name}" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements DisplayName="ZeroNoise" Description="ZeroNoise" Square150x150Logo="Assets\\Logo.png" Square44x44Logo="Assets\\Logo.png" BackgroundColor="transparent" />
-    </Application>
-  </Applications>
-  <Capabilities>
-    <rescap:Capability Name="runFullTrust" />
-    <uap3:Capability Name="userNotificationListener" />
-  </Capabilities>
-</Package>
-"""
-    manifest_path.write_text(manifest, encoding="utf-8")
-    return {
-        "manifest_path": str(manifest_path),
-        "register_command": (
-            f'Add-AppxPackage -Register "{manifest_path}" -ExternalLocation "{Path(exe).parent}"'
-        ),
-    }
-
-
 class UiaComReader:
-    """Pure-ctypes CUIAutomation8 + IUIAutomationCacheRequest reader strictly gated by process whitelist."""
+    """Pure-ctypes CUIAutomation8 + IUIAutomationCacheRequest reader reusing per-thread COM instances."""
 
     _CLSID_CUIA8 = "E22AD333-B25F-460C-83D0-0581107395C9"
     _IID_IUIA = "30CBE57D-D9D0-452A-AB13-7AC5AC4825EE"
     _UIA_NAME_PROP = 30005
+    _tls = threading.local()
     _CONTROL_TYPE_NAMES = {
         50000: "Button",
         50001: "Calendar",
@@ -227,84 +136,117 @@ class UiaComReader:
     }
 
     @classmethod
-    def read_element_at_point(cls, x: int, y: int) -> dict[str, Any] | None:
+    def _read_elem_props(cls, elem: ctypes.c_void_p, oleaut32: Any) -> dict[str, Any]:
+        ev = _vt(elem)
+        b_name = ctypes.c_void_p()
+        hr_n = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(ev[23])(
+            elem, ctypes.byref(b_name)
+        )
+        nm = ""
+        if hr_n == 0 and b_name.value:
+            nm = ctypes.wstring_at(b_name.value)
+            oleaut32.SysFreeString(b_name)
+
+        b_aid = ctypes.c_void_p()
+        hr_a = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(ev[29])(
+            elem, ctypes.byref(b_aid)
+        )
+        aid = ""
+        if hr_a == 0 and b_aid.value:
+            aid = ctypes.wstring_at(b_aid.value)
+            oleaut32.SysFreeString(b_aid)
+
+        ct_id = ctypes.c_int(0)
+        hr_c = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(ev[21])(
+            elem, ctypes.byref(ct_id)
+        )
+        ct_val = int(ct_id.value) if hr_c == 0 else 0
+        ct_nm = cls._CONTROL_TYPE_NAMES.get(ct_val, str(ct_val)) if hr_c == 0 else ""
+
+        rc = wintypes.RECT()
+        hr_r = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.RECT))(ev[43])(
+            elem, ctypes.byref(rc)
+        )
+        box = (
+            {
+                "x": int(rc.left),
+                "y": int(rc.top),
+                "w": max(0, int(rc.right - rc.left)),
+                "h": max(0, int(rc.bottom - rc.top)),
+            }
+            if hr_r == 0
+            else None
+        )
+        return {
+            "name": nm[:240],
+            "automation_id": aid[:160],
+            "control_type": ct_nm[:80],
+            "control_type_id": ct_val,
+            "bbox": box,
+        }
+
+    @classmethod
+    def _reset_session(cls) -> None:
+        tls = cls._tls
+        for key in ("cache_req_name", "walker", "uia"):
+            ptr = getattr(tls, key, None)
+            if ptr is not None:
+                try:
+                    _release(ptr)
+                except Exception:
+                    pass
+                setattr(tls, key, None)
+
+    @classmethod
+    def _get_session(cls) -> tuple[ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p | None, Any] | None:
         if sys.platform != "win32":
             return None
+        tls = cls._tls
+        uia = getattr(tls, "uia", None)
+        walker = getattr(tls, "walker", None)
+        if uia is not None and uia.value and walker is not None and walker.value:
+            return uia, walker, getattr(tls, "cache_req_name", None), tls.oleaut32
+
         ole32 = ctypes.windll.ole32
         oleaut32 = ctypes.windll.oleaut32
         oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
-        ole32.CoInitializeEx(None, 0)
+        if not getattr(tls, "co_initialized", False):
+            # COINIT_MULTITHREADED (0); if thread is already STA, RPC_E_CHANGED_MODE still lets UIA run.
+            ole32.CoInitializeEx(None, 0)
+            tls.co_initialized = True
+
         uia = ctypes.c_void_p()
-        el = ctypes.c_void_p()
-        try:
-            clsid = _to_guid(cls._CLSID_CUIA8)
-            iid = _to_guid(cls._IID_IUIA)
-            hr = ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(uia))
-            if hr != 0 or not uia.value:
-                return None
-
-            uv = _vt(uia)
-            pt = wintypes.POINT(int(x), int(y))
-            hr_el = ctypes.WINFUNCTYPE(
-                ctypes.c_long,
-                ctypes.c_void_p,
-                wintypes.POINT,
-                ctypes.POINTER(ctypes.c_void_p),
-            )(uv[7])(uia, pt, ctypes.byref(el))
-            if hr_el != 0 or not el.value:
-                return None
-
-            ev = _vt(el)
-            b_name = ctypes.c_void_p()
-            hr_name = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(ev[23])(
-                el, ctypes.byref(b_name)
-            )
-            name = ""
-            if hr_name == 0 and b_name.value:
-                name = ctypes.wstring_at(b_name.value)
-                oleaut32.SysFreeString(b_name)
-
-            b_aid = ctypes.c_void_p()
-            hr_aid = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(ev[29])(
-                el, ctypes.byref(b_aid)
-            )
-            aid = ""
-            if hr_aid == 0 and b_aid.value:
-                aid = ctypes.wstring_at(b_aid.value)
-                oleaut32.SysFreeString(b_aid)
-
-            ct_id = ctypes.c_int(0)
-            hr_ct = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(ev[21])(
-                el, ctypes.byref(ct_id)
-            )
-            ct_name = cls._CONTROL_TYPE_NAMES.get(int(ct_id.value), str(ct_id.value)) if hr_ct == 0 else ""
-
-            rc = wintypes.RECT()
-            hr_rc = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.RECT))(ev[43])(
-                el, ctypes.byref(rc)
-            )
-            bbox = (
-                {
-                    "x": int(rc.left),
-                    "y": int(rc.top),
-                    "w": max(0, int(rc.right - rc.left)),
-                    "h": max(0, int(rc.bottom - rc.top)),
-                }
-                if hr_rc == 0
-                else None
-            )
-            return {
-                "name": name[:240],
-                "automation_id": aid[:160],
-                "control_type": ct_name[:80],
-                "bbox": bbox,
-            }
-        except Exception:
+        clsid = _to_guid(cls._CLSID_CUIA8)
+        iid = _to_guid(cls._IID_IUIA)
+        hr = ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(uia))
+        if hr != 0 or not uia.value:
             return None
-        finally:
-            _release(el)
+
+        uv = _vt(uia)
+        walker = ctypes.c_void_p()
+        hr_w = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(uv[14])(
+            uia, ctypes.byref(walker)
+        )
+        if hr_w != 0 or not walker.value:
             _release(uia)
-            ole32.CoUninitialize()
+            return None
+
+        cr = ctypes.c_void_p()
+        ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(uv[20])(
+            uia, ctypes.byref(cr)
+        )
+        if cr.value:
+            crv = _vt(cr)
+            ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int)(crv[3])(cr, cls._UIA_NAME_PROP)
+            ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int)(crv[7])(cr, 2)
+        else:
+            cr = None
+
+        tls.uia = uia
+        tls.walker = walker
+        tls.cache_req_name = cr
+        tls.oleaut32 = oleaut32
+        return uia, walker, cr, oleaut32
 
     @classmethod
     def read_block_at_point(
@@ -315,72 +257,13 @@ class UiaComReader:
         window_bbox: Any | None = None,
     ) -> dict[str, Any] | None:
         """Resolves a meaningful discrete UI block at (x, y) by walking ControlView ancestors cleanly."""
-        if sys.platform != "win32":
+        sess = cls._get_session()
+        if sess is None:
             return None
-        ole32 = ctypes.windll.ole32
-        oleaut32 = ctypes.windll.oleaut32
-        oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
-        ole32.CoInitializeEx(None, 0)
-        uia = ctypes.c_void_p()
-        walker = ctypes.c_void_p()
+        uia, walker, _cr, oleaut32 = sess
         chain: list[ctypes.c_void_p] = []
 
-        def _read_props(elem: ctypes.c_void_p) -> dict[str, Any]:
-            ev = _vt(elem)
-            b_name = ctypes.c_void_p()
-            hr_n = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(ev[23])(
-                elem, ctypes.byref(b_name)
-            )
-            nm = ""
-            if hr_n == 0 and b_name.value:
-                nm = ctypes.wstring_at(b_name.value)
-                oleaut32.SysFreeString(b_name)
-
-            b_aid = ctypes.c_void_p()
-            hr_a = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(ev[29])(
-                elem, ctypes.byref(b_aid)
-            )
-            aid = ""
-            if hr_a == 0 and b_aid.value:
-                aid = ctypes.wstring_at(b_aid.value)
-                oleaut32.SysFreeString(b_aid)
-
-            ct_id = ctypes.c_int(0)
-            hr_c = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(ev[21])(
-                elem, ctypes.byref(ct_id)
-            )
-            ct_val = int(ct_id.value) if hr_c == 0 else 0
-            ct_nm = cls._CONTROL_TYPE_NAMES.get(ct_val, str(ct_val)) if hr_c == 0 else ""
-
-            rc = wintypes.RECT()
-            hr_r = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.RECT))(ev[43])(
-                elem, ctypes.byref(rc)
-            )
-            box = (
-                {
-                    "x": int(rc.left),
-                    "y": int(rc.top),
-                    "w": max(0, int(rc.right - rc.left)),
-                    "h": max(0, int(rc.bottom - rc.top)),
-                }
-                if hr_r == 0
-                else None
-            )
-            return {
-                "name": nm[:240],
-                "automation_id": aid[:160],
-                "control_type": ct_nm[:80],
-                "control_type_id": ct_val,
-                "bbox": box,
-            }
-
         try:
-            clsid = _to_guid(cls._CLSID_CUIA8)
-            iid = _to_guid(cls._IID_IUIA)
-            hr = ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(uia))
-            if hr != 0 or not uia.value:
-                return None
-
             uv = _vt(uia)
             leaf = ctypes.c_void_p()
             pt = wintypes.POINT(int(x), int(y))
@@ -394,7 +277,7 @@ class UiaComReader:
                 return None
             chain.append(leaf)
 
-            leaf_props = _read_props(leaf)
+            leaf_props = cls._read_elem_props(leaf, oleaut32)
             chosen = dict(leaf_props)
 
             win_w = int(getattr(window_bbox, "w", 0) or 0)
@@ -409,52 +292,46 @@ class UiaComReader:
             )
 
             if need_parent:
-                hr_w = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(uv[14])(
-                    uia, ctypes.byref(walker)
-                )
-                if hr_w == 0 and walker.value:
-                    wv = _vt(walker)
-                    cur = leaf
-                    for _ in range(5):
-                        parent = ctypes.c_void_p()
-                        hr_p = ctypes.WINFUNCTYPE(
-                            ctypes.c_long,
-                            ctypes.c_void_p,
-                            ctypes.c_void_p,
-                            ctypes.POINTER(ctypes.c_void_p),
-                        )(wv[3])(walker, cur, ctypes.byref(parent))
-                        if hr_p != 0 or not parent.value:
+                wv = _vt(walker)
+                cur = leaf
+                for _ in range(5):
+                    parent = ctypes.c_void_p()
+                    hr_p = ctypes.WINFUNCTYPE(
+                        ctypes.c_long,
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_void_p),
+                    )(wv[3])(walker, cur, ctypes.byref(parent))
+                    if hr_p != 0 or not parent.value:
+                        break
+                    chain.append(parent)
+                    props = cls._read_elem_props(parent, oleaut32)
+                    pbox = props.get("bbox")
+                    if isinstance(pbox, dict):
+                        pw, ph = pbox["w"], pbox["h"]
+                        too_huge = bool(
+                            win_w > 0
+                            and win_h > 0
+                            and (pw > int(win_w * 0.90) or ph > int(win_h * 0.90) or (pw * ph) > int(win_area * 0.72))
+                        )
+                        if props.get("control_type_id") == 50032:  # Window root
                             break
-                        chain.append(parent)
-                        props = _read_props(parent)
-                        pbox = props.get("bbox")
-                        if isinstance(pbox, dict):
-                            pw, ph = pbox["w"], pbox["h"]
-                            too_huge = bool(
-                                win_w > 0
-                                and win_h > 0
-                                and (pw > int(win_w * 0.90) or ph > int(win_h * 0.90) or (pw * ph) > int(win_area * 0.72))
-                            )
-                            if props.get("control_type_id") == 50032:  # Window root
+                        if pw >= 40 and ph >= 28 and not too_huge:
+                            chosen = props
+                            if not chosen.get("name") and leaf_props.get("name"):
+                                chosen["name"] = leaf_props["name"]
+                            if pw >= 110 and ph >= 42:
                                 break
-                            if pw >= 40 and ph >= 28 and not too_huge:
-                                chosen = props
-                                if not chosen.get("name") and leaf_props.get("name"):
-                                    chosen["name"] = leaf_props["name"]
-                                if pw >= 110 and ph >= 42:
-                                    break
-                        cur = parent
+                    cur = parent
 
             chosen.pop("control_type_id", None)
             return chosen
         except Exception:
+            cls._reset_session()
             return None
         finally:
             for item in chain:
                 _release(item)
-            _release(walker)
-            _release(uia)
-            ole32.CoUninitialize()
 
     @classmethod
     def read_block_chain_at_point(
@@ -466,71 +343,13 @@ class UiaComReader:
         max_depth: int = 8,
     ) -> list[dict[str, Any]]:
         """Returns an ordered [innermost -> parent -> ... container] list of distinct UI blocks at (x, y)."""
-        if sys.platform != "win32":
+        sess = cls._get_session()
+        if sess is None:
             return []
-        ole32 = ctypes.windll.ole32
-        oleaut32 = ctypes.windll.oleaut32
-        oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
-        ole32.CoInitializeEx(None, 0)
-        uia = ctypes.c_void_p()
-        walker = ctypes.c_void_p()
+        uia, walker, _cr, oleaut32 = sess
         chain_ptrs: list[ctypes.c_void_p] = []
 
-        def _read_props(elem: ctypes.c_void_p) -> dict[str, Any]:
-            ev = _vt(elem)
-            b_name = ctypes.c_void_p()
-            hr_n = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(ev[23])(
-                elem, ctypes.byref(b_name)
-            )
-            nm = ""
-            if hr_n == 0 and b_name.value:
-                nm = ctypes.wstring_at(b_name.value)
-                oleaut32.SysFreeString(b_name)
-
-            b_aid = ctypes.c_void_p()
-            hr_a = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(ev[29])(
-                elem, ctypes.byref(b_aid)
-            )
-            aid = ""
-            if hr_a == 0 and b_aid.value:
-                aid = ctypes.wstring_at(b_aid.value)
-                oleaut32.SysFreeString(b_aid)
-
-            ct_id = ctypes.c_int(0)
-            hr_c = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(ev[21])(
-                elem, ctypes.byref(ct_id)
-            )
-            ct_val = int(ct_id.value) if hr_c == 0 else 0
-            ct_nm = cls._CONTROL_TYPE_NAMES.get(ct_val, str(ct_val)) if hr_c == 0 else ""
-
-            rc = wintypes.RECT()
-            hr_r = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.RECT))(ev[43])(
-                elem, ctypes.byref(rc)
-            )
-            box = (
-                {
-                    "x": int(rc.left),
-                    "y": int(rc.top),
-                    "w": max(0, int(rc.right - rc.left)),
-                    "h": max(0, int(rc.bottom - rc.top)),
-                }
-                if hr_r == 0
-                else None
-            )
-            return {
-                "name": nm[:240],
-                "automation_id": aid[:160],
-                "control_type": ct_nm[:80],
-                "control_type_id": ct_val,
-                "bbox": box,
-            }
-
         try:
-            clsid = _to_guid(cls._CLSID_CUIA8)
-            iid = _to_guid(cls._IID_IUIA)
-            hr = ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(uia))
-            if hr != 0 or not uia.value:
-                return []
             uv = _vt(uia)
             leaf = ctypes.c_void_p()
             hr_el = ctypes.WINFUNCTYPE(
@@ -575,36 +394,30 @@ class UiaComReader:
                     blocks.append(entry)
                 return True
 
-            if _maybe_append(_read_props(leaf)):
-                hr_w = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(uv[14])(
-                    uia, ctypes.byref(walker)
-                )
-                if hr_w == 0 and walker.value:
-                    wv = _vt(walker)
-                    cur = leaf
-                    for _ in range(max_depth):
-                        parent = ctypes.c_void_p()
-                        hr_p = ctypes.WINFUNCTYPE(
-                            ctypes.c_long,
-                            ctypes.c_void_p,
-                            ctypes.c_void_p,
-                            ctypes.POINTER(ctypes.c_void_p),
-                        )(wv[3])(walker, cur, ctypes.byref(parent))
-                        if hr_p != 0 or not parent.value:
-                            break
-                        chain_ptrs.append(parent)
-                        if not _maybe_append(_read_props(parent)):
-                            break
-                        cur = parent
+            if _maybe_append(cls._read_elem_props(leaf, oleaut32)):
+                wv = _vt(walker)
+                cur = leaf
+                for _ in range(max_depth):
+                    parent = ctypes.c_void_p()
+                    hr_p = ctypes.WINFUNCTYPE(
+                        ctypes.c_long,
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_void_p),
+                    )(wv[3])(walker, cur, ctypes.byref(parent))
+                    if hr_p != 0 or not parent.value:
+                        break
+                    chain_ptrs.append(parent)
+                    if not _maybe_append(cls._read_elem_props(parent, oleaut32)):
+                        break
+                    cur = parent
             return blocks
         except Exception:
+            cls._reset_session()
             return []
         finally:
             for item in chain_ptrs:
                 _release(item)
-            _release(walker)
-            _release(uia)
-            ole32.CoUninitialize()
 
     @classmethod
     def read_visible_messages_in_rect(
@@ -623,12 +436,10 @@ class UiaComReader:
             return []
         cx2, cy2 = cx + cw, cy + ch
 
-        ole32 = ctypes.windll.ole32
-        oleaut32 = ctypes.windll.oleaut32
-        oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
-        ole32.CoInitializeEx(None, 0)
-        uia = ctypes.c_void_p()
-        walker = ctypes.c_void_p()
+        sess = cls._get_session()
+        if sess is None:
+            return []
+        uia, walker, _cr, oleaut32 = sess
         to_release: list[ctypes.c_void_p] = []
 
         def _get_props(elem: ctypes.c_void_p) -> tuple[str, int, tuple[int, int, int, int] | None]:
@@ -749,17 +560,7 @@ class UiaComReader:
             return True
 
         try:
-            clsid = _to_guid(cls._CLSID_CUIA8)
-            iid = _to_guid(cls._IID_IUIA)
-            hr = ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(uia))
-            if hr != 0 or not uia.value:
-                return []
             uv = _vt(uia)
-            hr_w = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(uv[14])(
-                uia, ctypes.byref(walker)
-            )
-            if hr_w != 0 or not walker.value:
-                return []
             wv = _vt(walker)
 
             # 1. Fast spatial ElementFromPoint grid inside clip_rect (reaches deep Chromium/Telegram messages cleanly)
@@ -805,10 +606,10 @@ class UiaComReader:
                 return results
             to_release.append(root)
 
-            queue: list[ctypes.c_void_p] = [root]
+            queue: deque[ctypes.c_void_p] = deque([root])
             visited = 0
             while queue and visited < max_nodes and len(results) < max_items:
-                cur = queue.pop(0)
+                cur = queue.popleft()
                 visited += 1
                 nm, ct_val, box = _get_props(cur)
                 if box is not None and box[2] > 0 and box[3] > 0:
@@ -827,29 +628,15 @@ class UiaComReader:
 
             return results
         except Exception:
+            cls._reset_session()
             return results
         finally:
             for item in to_release:
                 _release(item)
-            _release(walker)
-            _release(uia)
-            ole32.CoUninitialize()
 
     @classmethod
     def check_available(cls) -> bool:
-        if sys.platform != "win32":
-            return False
-        ole32 = ctypes.windll.ole32
-        ole32.CoInitializeEx(None, 0)
-        uia = ctypes.c_void_p()
-        try:
-            clsid = _to_guid(cls._CLSID_CUIA8)
-            iid = _to_guid(cls._IID_IUIA)
-            hr = ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(uia))
-            return hr == 0 and bool(uia.value)
-        finally:
-            _release(uia)
-            ole32.CoUninitialize()
+        return cls._get_session() is not None
 
     @classmethod
     def read_window_summary(
@@ -864,28 +651,14 @@ class UiaComReader:
         if not is_uia_process_allowed(process_name, allowed_processes):
             return None
 
-        ole32 = ctypes.windll.ole32
-        oleaut32 = ctypes.windll.oleaut32
-        oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
-        ole32.CoInitializeEx(None, 0)
-        uia = ctypes.c_void_p()
-        cr = ctypes.c_void_p()
+        sess = cls._get_session()
+        if sess is None:
+            return None
+        uia, _walker, cr, oleaut32 = sess
         el = ctypes.c_void_p()
         try:
-            clsid = _to_guid(cls._CLSID_CUIA8)
-            iid = _to_guid(cls._IID_IUIA)
-            hr = ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(uia))
-            if hr != 0 or not uia.value:
-                return None
-
             uv = _vt(uia)
-            ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(uv[20])(
-                uia, ctypes.byref(cr)
-            )
-            if cr.value:
-                crv = _vt(cr)
-                ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int)(crv[3])(cr, cls._UIA_NAME_PROP)
-                ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int)(crv[7])(cr, 2)
+            if cr is not None and cr.value:
                 # slot 10: ElementFromHandleBuildCache
                 hr_el = ctypes.WINFUNCTYPE(
                     ctypes.c_long,
@@ -914,11 +687,11 @@ class UiaComReader:
                 name = ctypes.wstring_at(bstr.value)
                 oleaut32.SysFreeString(bstr)
             return {"hwnd": hwnd, "process_name": process_name, "uia_name": name}
+        except Exception:
+            cls._reset_session()
+            return None
         finally:
             _release(el)
-            _release(cr)
-            _release(uia)
-            ole32.CoUninitialize()
 
 
 class DwmWindowCapturer:
@@ -969,50 +742,17 @@ class DwmWindowCapturer:
         return encode_bgra_to_png(w, h, raw)
 
 
-class WinRtOcrAdapter:
-    """Checks Windows 11 in-process WinRT OcrEngine availability."""
-
-    _CLSID_OCR = "Windows.Media.Ocr.OcrEngine"
-    _IID_STATICS = "5BFFA85A-3384-3540-9940-699120D428A8"
-
-    @classmethod
-    def check_available(cls) -> bool:
-        if sys.platform != "win32":
-            return False
-        try:
-            cb = ctypes.windll.combase
-            cb.RoInitialize(1)
-            hstr = ctypes.c_void_p()
-            cb.WindowsCreateString.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
-            cb.WindowsDeleteString.argtypes = [ctypes.c_void_p]
-            cb.RoGetActivationFactory.argtypes = [
-                ctypes.c_void_p,
-                ctypes.POINTER(_GUID),
-                ctypes.POINTER(ctypes.c_void_p),
-            ]
-            cb.WindowsCreateString(cls._CLSID_OCR, len(cls._CLSID_OCR), ctypes.byref(hstr))
-            fac = ctypes.c_void_p()
-            iid = _to_guid(cls._IID_STATICS)
-            hr = cb.RoGetActivationFactory(hstr, ctypes.byref(iid), ctypes.byref(fac))
-            if hstr.value:
-                cb.WindowsDeleteString(hstr)
-            if fac.value:
-                _release(fac)
-            return hr == 0
-        except Exception:
-            return False
-
-
 class WindowsSensorWorker:
     """Event-driven Windows sensor: WinEventHook wakeup + whitelisted UIA + dHash-deduped capture (Trap 2 safe)."""
 
-    def __init__(self, *, env: EnvOverrides | None = None) -> None:
-        self.client = CoreWorkerClient(
+    def __init__(self, *, env: EnvOverrides | None = None, client: Any = None) -> None:
+        self.client = client or CoreWorkerClient(
             worker_id="windows_sensors",
             role="sensors",
             topics=["policy", "config"],
             env=env,
         )
+        self._owns_client = client is None
         self._stop = threading.Event()
         self._wake_event = threading.Event()
         self._last_hwnd: int = 0
@@ -1037,7 +777,6 @@ class WindowsSensorWorker:
                     "pid": os.getpid(),
                     "metrics": {
                         "uia_available": UiaComReader.check_available(),
-                        "winrt_ocr_available": WinRtOcrAdapter.check_available(),
                         "event_driven": True,
                     },
                 },
@@ -1059,7 +798,8 @@ class WindowsSensorWorker:
             self._stop.set()
             self._wake_event.set()
             watcher.stop()
-            self.client.close()
+            if self._owns_client:
+                self.client.close()
 
     def _on_win_event(self, ev: int, hwnd: int) -> None:
         if ev == EVENT_SYSTEM_FOREGROUND:
@@ -1115,39 +855,38 @@ class WindowsSensorWorker:
                     pass
                 return
 
-            # Trap 2 guard: only capture on event if UIA text was absent, dedupe via 64-bit dHash
-            if win_cfg.ocr_enabled or win_cfg.vision_fallback_enabled:
-                captured = DwmWindowCapturer.capture_hwnd_bgra(ctx.hwnd)
-                if captured is None:
-                    return
-                cw, ch, raw_bgra = captured
-                dhash = compute_bgra_dhash64(cw, ch, raw_bgra)
-                prev_hash = self._last_dhash_by_hwnd.get(ctx.hwnd)
-                if prev_hash is not None and hamming_distance64(prev_hash, dhash) <= win_cfg.dhash_hamming_threshold:
-                    return
-                self._last_dhash_by_hwnd[ctx.hwnd] = dhash
+        # Trap 2 guard: only capture on event if UIA text was absent, dedupe via 64-bit dHash
+        if win_cfg.vision_fallback_enabled:
+            captured = DwmWindowCapturer.capture_hwnd_bgra(ctx.hwnd)
+            if captured is None:
+                return
+            cw, ch, raw_bgra = captured
+            dhash = compute_bgra_dhash64(cw, ch, raw_bgra)
+            prev_hash = self._last_dhash_by_hwnd.get(ctx.hwnd)
+            if prev_hash is not None and hamming_distance64(prev_hash, dhash) <= win_cfg.dhash_hamming_threshold:
+                return
+            self._last_dhash_by_hwnd[ctx.hwnd] = dhash
 
-                if win_cfg.vision_fallback_enabled:
-                    import base64
+            import base64
 
-                    png_bytes = encode_bgra_to_png(cw, ch, raw_bgra)
-                    b64 = base64.b64encode(png_bytes).decode("ascii")
-                    try:
-                        self.client.post(
-                            "/api/classify",
+            png_bytes = encode_bgra_to_png(cw, ch, raw_bgra)
+            b64 = base64.b64encode(png_bytes).decode("ascii")
+            try:
+                self.client.post(
+                    "/api/classify",
+                    {
+                        "items": [
                             {
-                                "items": [
-                                    {
-                                        "id": f"vis_{ctx.hwnd}_{int(time.time())}",
-                                        "source": "vision",
-                                        "app_or_domain": ctx.process_name,
-                                        "title": ctx.title[:240],
-                                        "hwnd": ctx.hwnd,
-                                        "bbox": ctx.bbox.__dict__ if ctx.bbox else None,
-                                        "image_b64": b64,
-                                    }
-                                ]
-                            },
-                        )
-                    except Exception:
-                        pass
+                                "id": f"vis_{ctx.hwnd}_{int(time.time())}",
+                                "source": "vision",
+                                "app_or_domain": ctx.process_name,
+                                "title": ctx.title[:240],
+                                "hwnd": ctx.hwnd,
+                                "bbox": ctx.bbox.__dict__ if ctx.bbox else None,
+                                "image_b64": b64,
+                            }
+                        ]
+                    },
+                )
+            except Exception:
+                pass

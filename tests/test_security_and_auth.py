@@ -1,4 +1,4 @@
-"""Security, Windows DPAPI, Origin/CORS, CSP, and path traversal tests."""
+"""Security, Windows DPAPI, Origin/CORS, CSP, path traversal, and ModelRouter key verification tests."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ import httpx
 
 from tests.conftest import InMemorySecretBackend
 from zeronoise.adapters.dpapi_secrets import SecretManager, mask_secret, protect_bytes, sanitize_secret, unprotect_bytes
-from zeronoise.adapters.engines.google import GoogleGeminiEngine
-from zeronoise.adapters.engines.openai_compat import OpenAICompatEngine
 from zeronoise.adapters.http.routes import SHELL_DIR
+from zeronoise.adapters.models.google import GeminiLLMModel
+from zeronoise.adapters.models.openai_compat import OpenAICompatLLMModel
 from zeronoise.bootstrap import create_app
 
 
@@ -40,7 +40,7 @@ def test_dpapi_and_per_provider_key_isolation(tmp_env) -> None:
         assert r_o.status_code == 200
         assert r_o.json()["key_masked"] == "***5678"
 
-        # Update policy -> user config.json must never contain keys or custom base_url
+        # Update policy -> user config.json must never contain keys
         p_up = client.put("/api/policy", headers=headers, json={"mode": "balanced"})
         assert p_up.status_code == 200
         cfg_text = tmp_env.resolved_user_config_path().read_text(encoding="utf-8")
@@ -57,10 +57,10 @@ def test_auth_origin_csp_and_static_traversal(tmp_env) -> None:
 
         for method, path in [
             ("GET", "/api/status"),
+            ("GET", "/api/models"),
             ("GET", "/api/policy"),
             ("GET", "/api/stats"),
             ("POST", "/api/classify"),
-            ("POST", "/mcp"),
             ("GET", "/api/hub/state"),
         ]:
             assert client.request(method, path).status_code == 401
@@ -108,7 +108,9 @@ def test_auth_origin_csp_and_static_traversal(tmp_env) -> None:
         assert "object-src 'none'" in shell_csp
         assert "onclick=" not in shell_resp.text.lower()
         assert "btnTestEngineKey" in shell_resp.text
-        assert "btnGenerate" in shell_resp.text
+        assert "btnSaveAbstractPrompt" in shell_resp.text
+        assert "btnAddRule" in shell_resp.text
+        assert "modelsRouterList" in shell_resp.text
         assert "liveLogsList" in shell_resp.text
         assert "btnTogglePause" in shell_resp.text
         assert "themeSelect" not in shell_resp.text
@@ -133,8 +135,8 @@ def test_secret_quote_sanitization_and_live_key_verification(tmp_env) -> None:
                     200,
                     json={
                         "models": [
-                            {"name": "models/gemini-3.5-flash-lite"},
-                            {"name": "models/gemini-embedding-2"},
+                            {"name": "models/gemini-2.5-flash-lite"},
+                            {"name": "models/gemini-embedding-001"},
                         ]
                     },
                 )
@@ -152,13 +154,13 @@ def test_secret_quote_sanitization_and_live_key_verification(tmp_env) -> None:
     backend = InMemorySecretBackend()
     sec_mgr = SecretManager(backend)
     mock_http = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
-    g_eng = GoogleGeminiEngine(secret_manager=sec_mgr, client=mock_http)
-    o_eng = OpenAICompatEngine(base_url="https://api.openai.com/v1", secret_manager=sec_mgr, client=mock_http)
+    g_llm = GeminiLLMModel(secret_manager=sec_mgr, client=mock_http)
+    o_llm = OpenAICompatLLMModel(base_url="https://api.openai.com/v1", secret_manager=sec_mgr, client=mock_http)
 
     app = create_app(
         env=tmp_env,
         secret_backend=backend,
-        engines_override={"google": g_eng, "openai_compat": o_eng},
+        llm_overrides={"google": g_llm, "openai_compat": o_llm},
     )
     headers = {"X-ZeroNoise-Token": tmp_env.api_token}
 

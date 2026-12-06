@@ -1,19 +1,16 @@
-"""End-to-end tests for Stage 3: CoreDataHub, DB rules, OpenClaw Google agent, MCP, HKCU hygiene, notifications, and Win32 primitives."""
+"""End-to-end tests for Stage 3: CoreDataHub, direct DB rules CRUD, HKCU hygiene, notifications, and Win32 UIA primitives."""
 
 from __future__ import annotations
 
-import json
 import sys
 
 from fastapi.testclient import TestClient
-import httpx
 import pytest
 
-from tests.conftest import InMemorySecretBackend, extract_texts_from_google_embed, text_to_cluster_vector
-from zeronoise.adapters.agent_memory import MarkdownAgentMemory
-from zeronoise.adapters.dpapi_secrets import SecretManager
-from zeronoise.adapters.engines.google import GoogleGeminiEngine
-from zeronoise.adapters.windows.system_workers import UiaComReader, WinRtOcrAdapter
+from tests.conftest import InMemorySecretBackend
+from zeronoise.adapters.windows import censor_overlay
+from zeronoise.adapters.windows.censor_overlay import LightCensorOverlayRenderer
+from zeronoise.adapters.windows.system_workers import UiaComReader
 from zeronoise.adapters.windows.win32_common import (
     USER32,
     WS_EX_LAYERED,
@@ -24,7 +21,7 @@ from zeronoise.adapters.windows.win32_common import (
 )
 from zeronoise.bootstrap import create_app
 from zeronoise.core.domain.models import RegistrySnapshot, ToastNotification
-from zeronoise.core.domain.windows import is_uia_process_allowed, validate_hkcu_subkey
+from zeronoise.core.domain.windows import FORBIDDEN_UIA_PROCESSES, is_uia_process_allowed, validate_hkcu_subkey
 
 
 class InMemoryHkcuRegistry:
@@ -114,241 +111,58 @@ def test_core_data_hub_ws_workers_and_active_window(tmp_env) -> None:
         assert all(w["worker_id"] != "test_censor" for w in workers)
 
 
-def test_mcp_server_dynamic_rules_and_openclaw_agent_with_google_tools(tmp_env) -> None:
-    secret_backend = InMemorySecretBackend()
-    sec_mgr = SecretManager(secret_backend, env_engine_keys={"google": "AIza-stage3-test"})
-    tool_round = {"step": 0}
-
-    def mock_handler(request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
-        body = json.loads(request.content.decode("utf-8"))
-
-        if ":batchEmbedContents" in url:
-            texts = extract_texts_from_google_embed(body)
-            return httpx.Response(
-                200,
-                json={"embeddings": [{"values": text_to_cluster_vector(t, dim=256)} for t in texts]},
-            )
-
-        sys_text = ((body.get("systemInstruction") or {}).get("parts") or [{}])[0].get("text", "")
-        user_text = ""
-        for p in (body["contents"][0].get("parts") or []):
-            if "text" in p:
-                user_text += p["text"]
-
-        # Heartbeat curator prompt
-        if "OpenClaw Heartbeat" in user_text:
-            return httpx.Response(
-                200,
-                json={
-                    "candidates": [
-                        {
-                            "content": {
-                                "parts": [
-                                    {
-                                        "text": json.dumps(
-                                            [
-                                                {
-                                                    "pending_id": 1,
-                                                    "decision": "allow_exception",
-                                                    "rule_kind": "allowed_domain",
-                                                    "rule_value": "rust-lang.org",
-                                                    "confidence": 0.94,
-                                                    "reason": "Официальный сайт документации Rust",
-                                                },
-                                                {
-                                                    "pending_id": 2,
-                                                    "decision": "block_rule",
-                                                    "rule_kind": "blocked_domain",
-                                                    "rule_value": "clickbait.example",
-                                                    "confidence": 0.68,
-                                                    "reason": "Низкая уверенность, на проверку",
-                                                },
-                                            ],
-                                            ensure_ascii=False,
-                                        )
-                                    }
-                                ]
-                            }
-                        }
-                    ]
-                },
-            )
-
-        # Tool-calling chat test
-        if "functionDeclarations" in str(body.get("tools", "")):
-            tool_round["step"] += 1
-            if tool_round["step"] == 1:
-                return httpx.Response(
-                    200,
-                    json={
-                        "candidates": [
-                            {
-                                "content": {
-                                    "parts": [
-                                        {
-                                            "functionCall": {
-                                                "name": "set_censorship_mode",
-                                                "args": {"mode": "focus_full"},
-                                            }
-                                        },
-                                        {
-                                            "functionCall": {
-                                                "name": "add_rule",
-                                                "args": {
-                                                    "kind": "blocked_keyword",
-                                                    "value": "лотерея",
-                                                    "reason": "Запрос пользователя из чата",
-                                                },
-                                            }
-                                        },
-                                    ]
-                                }
-                            }
-                        ]
-                    },
-                )
-            return httpx.Response(
-                200,
-                json={
-                    "candidates": [
-                        {
-                            "content": {
-                                "parts": [
-                                    {"text": "Готово: включил режим focus_full и добавил триггер «лотерея» через MCP."}
-                                ]
-                            }
-                        }
-                    ]
-                },
-            )
-
-        assert len(sys_text) > 10 or sys_text == ""
-        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "OK"}]}}]})
-
-    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
-    google_engine = GoogleGeminiEngine(secret_manager=sec_mgr, client=mock_http)
-    fake_reg = InMemoryHkcuRegistry()
-
+def test_dynamic_rules_crud_and_sni_bypass_protection(tmp_env) -> None:
     app = create_app(
         env=tmp_env,
-        secret_backend=secret_backend,
-        engines_override={"google": google_engine, "openai_compat": google_engine},
-        registry_adapter=fake_reg,
+        secret_backend=InMemorySecretBackend(),
+        registry_adapter=InMemoryHkcuRegistry(),
     )
     headers = {"X-ZeroNoise-Token": tmp_env.api_token}
 
     with TestClient(app) as client:
-        # 1. Deferred fast_only observations enter pending_review automatically
-        r_cls = client.post(
-            "/api/classify",
+        # Protected SNI host cannot be blocked
+        r_prot = client.post(
+            "/api/rules",
             headers=headers,
-            json={
-                "fast_only": True,
-                "items": [
-                    {
-                        "id": "p1",
-                        "source": "mitm",
-                        "app_or_domain": "rust-lang.org",
-                        "url": "https://rust-lang.org/learn",
-                        "title": "Learn Rust Systems Programming",
-                    },
-                    {
-                        "id": "p2",
-                        "source": "mitm",
-                        "app_or_domain": "clickbait.example",
-                        "url": "https://clickbait.example/top10",
-                        "title": "Ten Surprising Facts Today",
-                    },
-                ],
-            },
+            json={"kind": "blocked_domain", "value": "online.sberbank.ru"},
         )
-        assert r_cls.status_code == 200
-        pending = client.get("/api/pending", headers=headers).json()["items"]
-        assert len(pending) == 2
+        assert r_prot.status_code == 400
 
-        # 2. Heartbeat in sleep mode: high-confidence item auto-applies rule + creates applied proposal;
-        # low-confidence item creates pending proposal
-        hb = client.post("/api/agent/heartbeat", headers=headers)
-        assert hb.status_code == 200
-        hb_data = hb.json()
-        assert hb_data["processed"] == 2
-        assert hb_data["auto_applied"] == 1
-        assert hb_data["proposed"] == 1
+        # Add allowed_domain & blocked_domain directly and verify immediate propagation to /api/check-domain
+        r_allow = client.post(
+            "/api/rules",
+            headers=headers,
+            json={"kind": "allowed_domain", "value": "rust-lang.org", "origin": "user", "reason": "Docs"},
+        )
+        assert r_allow.status_code == 200
+        assert client.get("/api/check-domain?domain=rust-lang.org", headers=headers).json()["verdict"] == "ALLOW"
 
-        # Verify dynamic rule immediately affects check-domain
-        chk_rust = client.get("/api/check-domain?domain=rust-lang.org", headers=headers).json()
-        assert chk_rust["verdict"] == "ALLOW"
-
-        # Pending proposal can be approved manually
-        proposals = client.get("/api/proposals", headers=headers).json()["proposals"]
-        pend_prop = next(p for p in proposals if p["status"] == "pending")
-        app_prop = client.post(f"/api/proposals/{pend_prop['id']}/apply", headers=headers)
-        assert app_prop.status_code == 200
+        r_blk = client.post(
+            "/api/rules",
+            headers=headers,
+            json={"kind": "blocked_domain", "value": "clickbait.example", "origin": "user", "reason": "Noise"},
+        )
+        assert r_blk.status_code == 200
+        blk_id = r_blk.json()["rule"]["id"]
         assert client.get("/api/check-domain?domain=clickbait.example", headers=headers).json()["verdict"] == "BLOCK"
 
-        # 1-click Undo of applied proposal removes its rule
-        applied_prop = next(p for p in proposals if p["status"] == "applied")
-        undo_res = client.post(f"/api/proposals/{applied_prop['id']}/reject", headers=headers)
-        assert undo_res.status_code == 200
-        assert undo_res.json()["status"] == "undone"
+        # Pause rule via PATCH -> immediately unblocked
+        r_pause = client.patch(f"/api/rules/{blk_id}", headers=headers, json={"enabled": False})
+        assert r_pause.status_code == 200
+        assert client.get("/api/check-domain?domain=clickbait.example", headers=headers).json()["verdict"] != "BLOCK"
 
-        # 3. Chat with Google Agent executes MCP tools via function calling
-        chat_res = client.post(
-            "/api/agent/chat",
-            headers=headers,
-            json={"message": "Включи строгий фокус и блокируй слово лотерея"},
-        )
-        assert chat_res.status_code == 200
-        assistant = chat_res.json()["assistant"]
-        assert "focus_full" in assistant["content"]
-        tool_names = [t["name"] for t in assistant["tool_calls"]]
-        assert "set_censorship_mode" in tool_names
-        assert "add_rule" in tool_names
+        # Re-enable and delete
+        assert client.patch(f"/api/rules/{blk_id}", headers=headers, json={"enabled": True}).status_code == 200
+        assert client.delete(f"/api/rules/{blk_id}", headers=headers).status_code == 200
+        assert client.get("/api/check-domain?domain=clickbait.example", headers=headers).json()["verdict"] != "BLOCK"
 
-        # 4. External MCP JSON-RPC 2.0 protocol check
-        mcp_init = client.post(
-            "/mcp",
-            headers=headers,
-            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
-        )
-        assert mcp_init.status_code == 200
-        assert mcp_init.json()["result"]["serverInfo"]["name"] == "zeronoise-mcp"
-
-        mcp_tools = client.post(
-            "/mcp",
-            headers=headers,
-            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-        ).json()["result"]["tools"]
-        assert any(t["name"] == "configure_worker" for t in mcp_tools)
-
-        mcp_res_read = client.post(
-            "/mcp",
-            headers=headers,
-            json={"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "zeronoise://memory/soul"}},
-        ).json()["result"]["contents"][0]
-        assert mcp_res_read["text"] == ""
-
-        # Configure worker via MCP
-        mcp_cfg = client.post(
-            "/mcp",
-            headers=headers,
-            json={
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {
-                    "name": "configure_worker",
-                    "arguments": {"section": "windows", "patch": {"uia_scan_interval_ms": 2000}},
-                },
-            },
-        )
-        assert mcp_cfg.status_code == 200
+        # Update windows config via HTTP
+        r_win = client.put("/api/windows/config", headers=headers, json={"uia_scan_interval_ms": 2000})
+        assert r_win.status_code == 200
         assert client.get("/api/windows/config", headers=headers).json()["uia_scan_interval_ms"] == 2000
 
 
-def test_reversible_hkcu_hygiene_notifications_and_memory_security(tmp_env, tmp_path) -> None:
-    # Registry double has one pre-existing key (value=1) and one absent key
+def test_reversible_hkcu_hygiene_and_notifications(tmp_env) -> None:
     subkey_cdm = r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
     subkey_exp = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
     fake_reg = InMemoryHkcuRegistry(
@@ -434,23 +248,44 @@ def test_reversible_hkcu_hygiene_notifications_and_memory_security(tmp_env, tmp_
         digest = client.get("/api/notifications", headers=headers).json()["items"]
         assert len(digest) == 2
 
-    # 3. OpenClaw markdown memory defaults to empty and rejects path traversal
-    mem = MarkdownAgentMemory(tmp_path / "mem")
-    mem.ensure_initialized()
-    assert mem.read_file("SOUL.md") == ""
-    mem.write_file("USER.md", "ZeroNoise custom note")
-    assert "ZeroNoise" in mem.read_file("USER.md")
-    with pytest.raises(ValueError):
-        mem.read_file("../secrets.txt")
 
+def test_windows_uia_whitelist_forbidden_guard_and_native_primitives(monkeypatch) -> None:
+    from zeronoise.core.domain.models import ActiveWindowContext, BBox
 
-def test_windows_uia_whitelist_and_native_primitives() -> None:
     allowed = ["Telegram.exe", "Discord.exe"]
     assert is_uia_process_allowed("C:\\Users\\demo\\Telegram.exe", allowed) is True
     assert is_uia_process_allowed("chrome.exe", allowed) is False
     assert is_uia_process_allowed("code.exe", allowed) is False
     # Even if user accidentally lists chrome.exe, hard safety guard rejects browsers/IDEs
     assert is_uia_process_allowed("chrome.exe", ["chrome.exe", "Telegram.exe"]) is False
+    assert "chrome.exe" in FORBIDDEN_UIA_PROCESSES
+    assert "code.exe" in FORBIDDEN_UIA_PROCESSES
+
+    # Verify LightCensorOverlayRenderer._scan_messages_once skips FORBIDDEN_UIA_PROCESSES without touching COM UIA
+    uia_called = {"count": 0}
+
+    def _forbid_uia(*args, **kwargs):
+        uia_called["count"] += 1
+        raise AssertionError("UIA must never run on FORBIDDEN_UIA_PROCESSES")
+
+    monkeypatch.setattr(UiaComReader, "read_visible_messages_in_rect", staticmethod(_forbid_uia))
+    monkeypatch.setattr(
+        censor_overlay,
+        "get_foreground_window_info",
+        lambda: ActiveWindowContext(
+            hwnd=111,
+            pid=222,
+            process_name="chrome.exe",
+            title="Chrome",
+            bbox=BBox(x=0, y=0, w=1200, h=800),
+        ),
+    )
+    renderer = LightCensorOverlayRenderer()
+    renderer._region_rules = [
+        {"id": 1, "process": "chrome.exe", "scope": "messages", "rx": 0.1, "ry": 0.1, "rw": 0.5, "rh": 0.5, "keywords": ["spam"]}
+    ]
+    assert renderer._scan_messages_once() is False
+    assert uia_called["count"] == 0
 
     if sys.platform == "win32" and USER32 is not None:
         hwnd = int(
@@ -477,4 +312,3 @@ def test_windows_uia_whitelist_and_native_primitives() -> None:
             USER32.DestroyWindow(hwnd)
 
         assert UiaComReader.check_available() is True
-        assert WinRtOcrAdapter.check_available() is True

@@ -1,9 +1,9 @@
-"""FastAPI application builder with strict Origin/CORS, bearer token auth, and CSP headers."""
+"""FastAPI application builder with strict Origin/CORS, bearer token auth, CSP headers, and clean lifecycle."""
 
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 import secrets
 from typing import Any
 
@@ -43,14 +43,10 @@ def install_security_middleware(app: Any, *, allowed_origins: set[str]) -> None:
         origin = request.headers.get("origin")
         is_allowed = origin is None or origin in allowed_origins
 
-        if origin is not None and not is_allowed and (
-            request.url.path.startswith("/api/") or request.url.path.startswith("/mcp")
-        ):
+        if origin is not None and not is_allowed and request.url.path.startswith("/api/"):
             return JSONResponse({"detail": "Origin not allowed"}, status_code=403)
 
-        if request.method == "OPTIONS" and (
-            request.url.path.startswith("/api/") or request.url.path.startswith("/mcp")
-        ):
+        if request.method == "OPTIONS" and request.url.path.startswith("/api/"):
             headers = {
                 "Vary": "Origin",
                 "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
@@ -65,7 +61,7 @@ def install_security_middleware(app: Any, *, allowed_origins: set[str]) -> None:
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Vary"] = "Origin"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        if request.url.path in {"/", "/shell"} or request.url.path.startswith(("/static/", "/shell/static/")):
+        if request.url.path in {"/", "/shell"} or request.url.path.startswith("/shell/static/"):
             response.headers["Content-Security-Policy"] = CSP_HEADER
         return response
 
@@ -79,27 +75,18 @@ def make_auth_dependency(api_token: str):
 
 
 def build_fastapi_app(container: Any) -> FastAPI:
-    async def _heartbeat_loop() -> None:
-        while True:
-            interval = max(10, int(container.config_manager.get_agent().heartbeat_interval_sec))
-            await asyncio.sleep(interval)
-            try:
-                if container.rule_store.list_pending(status="pending", limit=1):
-                    await container.agent_service.run_heartbeat(force=False)
-            except Exception:
-                pass
-
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        container.agent_memory.ensure_initialized()
+        container.event_loop = asyncio.get_running_loop()
         container.log_hub.emit("INFO", "system", f"Ядро ZeroNoise v{__version__} запущено")
-        hb_task = asyncio.create_task(_heartbeat_loop())
         try:
             yield
         finally:
-            hb_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await hb_task
+            try:
+                await container.model_router.aclose()
+            except Exception:
+                pass
+            container.event_loop = None
             try:
                 container.network_controller.stop()
             except Exception:
@@ -107,7 +94,7 @@ def build_fastapi_app(container: Any) -> FastAPI:
             container.log_hub.emit("INFO", "system", "Ядро ZeroNoise остановлено")
             container.db.close()
 
-    app = FastAPI(title="ZeroNoise Core v2", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="ZeroNoise Core", version=__version__, lifespan=lifespan)
     app.state.container = container
 
     runtime = container.config_manager.get_runtime()

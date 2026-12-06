@@ -1,20 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller --onefile spec building single standalone dist/ZeroNoise.exe (single-process + VPN-parallel)."""
+"""PyInstaller --onefile spec building lightweight standalone dist/ZeroNoise.exe (core + Windows UIA/DWM shell)."""
 
 from pathlib import Path
-from PyInstaller.utils.hooks import (
-    collect_data_files,
-    collect_dynamic_libs,
-    collect_submodules,
-)
-import mitmproxy_rs
+from PyInstaller.utils.hooks import collect_submodules
 
 ROOT = Path(SPECPATH).resolve()
-MITM_RS_HOOKS = str(Path(mitmproxy_rs.__file__).resolve().parent / "_pyinstaller")
 ICON_PATH = str(ROOT / "assets" / "zeronoise.ico")
 
 datas = [
     (str(ROOT / "config" / "defaults.json"), "config"),
+    (str(ROOT / "config" / "prompts.yaml"), "config"),
     (str(ROOT / "zeronoise" / "adapters" / "http" / "shell"), "zeronoise/adapters/http/shell"),
     (str(ROOT / "zeronoise" / "adapters" / "network" / "assets"), "zeronoise/adapters/network/assets"),
     (str(ROOT / "assets" / "zeronoise.ico"), "assets"),
@@ -22,28 +17,26 @@ datas = [
 
 binaries = []
 
-for pkg in ("mitmproxy", "mitmproxy_rs", "mitmproxy_windows", "publicsuffix2", "certifi", "cryptography", "aioquic"):
-    datas += collect_data_files(pkg, include_py_files=False)
-
-# Ensure mitmproxy_windows driver & redirector binaries are explicitly collected
-datas += collect_data_files("mitmproxy_windows", include_py_files=True)
-for pkg in ("mitmproxy_rs", "mitmproxy_windows", "cryptography", "zstandard", "brotli", "aioquic"):
-    binaries += collect_dynamic_libs(pkg)
-
 hiddenimports = [
     *collect_submodules("zeronoise"),
     *collect_submodules("uvicorn"),
     *collect_submodules("websockets"),
-    *collect_submodules("mitmproxy.addons"),
-    *collect_submodules("mitmproxy.proxy"),
-    *collect_submodules("mitmproxy.tools"),
-    "mitmproxy_rs",
-    "mitmproxy_windows",
     "pydantic_settings",
     "httpx",
-    "brotli",
-    "zstandard",
+]
+
+excludes = [
+    "tkinter",
+    "mitmproxy",
+    "mitmproxy_rs",
+    "mitmproxy_windows",
     "aioquic",
+    "cryptography",
+    "tornado",
+    "urwid",
+    "ldap3",
+    "pygments",
+    "publicsuffix2",
     "kaitaistruct",
 ]
 
@@ -53,10 +46,10 @@ a = Analysis(
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
-    hookspath=[MITM_RS_HOOKS],
+    hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter"],
+    excludes=excludes,
     noarchive=False,
     optimize=0,
 )
