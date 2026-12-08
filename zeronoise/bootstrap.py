@@ -14,6 +14,7 @@ from zeronoise.adapters.models import (
     GeminiEmbeddingModel,
     GeminiLLMModel,
     LLMDecisionModel,
+    LocalOnnxEmbeddingModel,
     ModelRouter,
     OpenAICompatEmbeddingModel,
     OpenAICompatLLMModel,
@@ -36,6 +37,7 @@ from zeronoise.adapters.sqlite_store import (
 from zeronoise.adapters.windows.system_workers import HkcuRegistryAdapter
 from zeronoise.config import ConfigManager, EnvOverrides
 from zeronoise.core.application.budget import BudgetGuardService
+from zeronoise.core.application.explore_agent import ExploreSessionGraph
 from zeronoise.core.application.memory import FeedbackService, SemanticMemoryService
 from zeronoise.core.application.orchestrator import PipelineOrchestrator
 from zeronoise.core.application.stages import (
@@ -45,6 +47,7 @@ from zeronoise.core.application.stages import (
     OCRStage,
     SemanticMemoryStage,
 )
+from zeronoise.core.application.timer_service import FocusTimerService
 from zeronoise.core.application.windows_services import (
     EffectivePolicyStore,
     HygieneService,
@@ -83,6 +86,9 @@ class AppContainer:
     hygiene_service: HygieneService
     notification_service: NotificationService
     notification_listener: NotificationListenerPort | None
+    timer_service: FocusTimerService | None = None
+    local_embedder: LocalOnnxEmbeddingModel | None = None
+    explore_agent: ExploreSessionGraph | None = None
     shutdown_callbacks: list[Callable[[], None]] = field(default_factory=list)
     event_loop: Any = None
 
@@ -94,6 +100,7 @@ class AppContainer:
         funnel = self.event_repo.layer_funnel_stats()
         budget = self.budget_guard.snapshot().to_dict()
         enabled_rules = self.rule_store.list_rules(enabled_only=True)
+        sem_metrics = self.semantic_service.metrics()
         return self.data_hub.state_snapshot(
             extra={
                 "policy": {
@@ -101,8 +108,19 @@ class AppContainer:
                     "censorship_mode": policy.censorship_mode,
                     "active_engine": policy.active_engine,
                     "blocked_keywords": list(policy.domains.blocked_keywords),
+                    "blocked_apps": list(policy.domains.blocked_apps),
+                    "blocked_title_regexes": list(policy.domains.blocked_title_regexes),
+                    "blocked_channels": list(policy.domains.blocked_channels),
+                    "blocked_domains": list(policy.domains.blocked_domains),
+                    "hard_block_domains": list(policy.domains.hard_block_domains),
+                    "allowed_domains": list(policy.domains.allowed_domains),
+                    "allowed_url_patterns": list(policy.domains.allowed_url_patterns),
+                    "allowed_apps": list(policy.domains.allowed_apps),
+                    "blocked_url_patterns": list(policy.domains.blocked_url_patterns),
                     "blocked_categories": list(policy.blocked_categories),
+                    "allowed_topics": list(policy.allowed_topics),
                     "custom_prompt": policy.custom_prompt,
+                    "semantic_vectors_count": int(sem_metrics.get("total_vectors") or 0),
                 },
                 "agent": agent.to_dict(),
                 "windows": {
@@ -121,6 +139,7 @@ class AppContainer:
                 "rules_count": len(enabled_rules),
                 "window_region_rules": extract_enabled_window_region_rules(enabled_rules),
                 "scene_count": self.scene_hub.snapshot().count,
+                "timer": self.timer_service.snapshot().to_dict() if self.timer_service is not None else {},
             }
         )
 
@@ -210,13 +229,13 @@ def build_container(
     runtime = cfg_mgr.get_runtime()
     active_profile = policy.active_profile()
 
-    semantic_service = SemanticMemoryService(vector_repo, dim=active_profile.embed_dim)
     scene_hub = InMemorySceneHub(
         on_change=lambda snap: data_hub.publish(
             HubEvent(type="scene.updated", topic="scene", source="scene_hub", payload=snap.to_dict())
         )
     )
 
+    local_embedder: LocalOnnxEmbeddingModel | None = None
     if model_router_override is not None:
         model_router = model_router_override
     else:
@@ -244,7 +263,14 @@ def build_container(
                     m.budget_guard = budget_guard
                 llms[k] = m
 
+        local_embedder = LocalOnnxEmbeddingModel(
+            models_root=cfg_mgr.data_dir / "models",
+            secret_manager=secret_manager,
+            preset="rubert-tiny2",
+            budget_guard=budget_guard,
+        )
         embeddings: dict[str, BaseEmbeddingModel] = {
+            "local_onnx": local_embedder,
             "google": GeminiEmbeddingModel(
                 secret_manager=secret_manager,
                 budget_guard=budget_guard,
@@ -305,6 +331,20 @@ def build_container(
             log_fn=log_hub.emit,
         )
 
+    eff_dim_fn = getattr(model_router, "effective_embed_dim", None)
+    initial_embed_dim = (
+        int(eff_dim_fn(active_profile.embed_dim))
+        if callable(eff_dim_fn)
+        else int(active_profile.embed_dim)
+    )
+    semantic_service = SemanticMemoryService(
+        vector_repo,
+        dim=initial_embed_dim,
+        on_change=lambda m: data_hub.publish(
+            HubEvent(type="semantic.updated", topic="semantic", source="semantic_memory", payload=m)
+        ),
+    )
+
     stages = [
         CacheStage(cache_repo),
         FastRulesStage(),
@@ -329,6 +369,19 @@ def build_container(
         semantic_service=semantic_service,
         model_router=model_router,
     )
+    explore_agent = ExploreSessionGraph(
+        model_router=model_router,
+        prompt_store=prompt_store,
+        policy_store=policy_store,
+        config_control=cfg_mgr,
+        rule_store=rule_store,
+        inspection_store=inspection_repo,
+        event_log=event_repo,
+        cache=cache_repo,
+        feedback_service=feedback_service,
+        semantic_service=semantic_service,
+        data_hub=data_hub,
+    )
 
     reg: HkcuRegistryPort = registry_adapter or HkcuRegistryAdapter()
     listener: NotificationListenerPort | None = notification_listener
@@ -345,6 +398,21 @@ def build_container(
         digest_store=digest_repo,
         listener=listener,
         data_hub=data_hub,
+    )
+
+    def _on_timer_mode_switched(new_mode: str, reason: str) -> None:
+        network_controller.invalidate_policy_cache()
+        try:
+            cache_repo.clear()
+        except Exception:
+            pass
+        log_hub.emit("INFO", "system", f"Таймер → режим «{new_mode}»: {reason}")
+
+    timer_service = FocusTimerService(
+        config_control=cfg_mgr,
+        policy_store=policy_store,
+        data_hub=data_hub,
+        on_mode_switched=_on_timer_mode_switched,
     )
 
     return AppContainer(
@@ -374,6 +442,9 @@ def build_container(
         hygiene_service=hygiene_service,
         notification_service=notification_service,
         notification_listener=listener,
+        timer_service=timer_service,
+        local_embedder=local_embedder,
+        explore_agent=explore_agent,
     )
 
 

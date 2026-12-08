@@ -108,8 +108,10 @@ def test_auth_origin_csp_and_static_traversal(tmp_env) -> None:
         assert "object-src 'none'" in shell_csp
         assert "onclick=" not in shell_resp.text.lower()
         assert "btnTestEngineKey" in shell_resp.text
-        assert "btnSaveAbstractPrompt" in shell_resp.text
-        assert "btnAddRule" in shell_resp.text
+        assert "btnOpenExploreFromBlocking" in shell_resp.text
+        assert "btnFullReset" in shell_resp.text
+        assert "btnSaveAbstractPrompt" not in shell_resp.text
+        assert "btnAddRule" not in shell_resp.text
         assert "modelsRouterList" in shell_resp.text
         assert "liveLogsList" in shell_resp.text
         assert "btnTogglePause" in shell_resp.text
@@ -135,7 +137,7 @@ def test_secret_quote_sanitization_and_live_key_verification(tmp_env) -> None:
                     200,
                     json={
                         "models": [
-                            {"name": "models/gemini-2.5-flash-lite"},
+                            {"name": "models/gemini-3.5-flash-lite"},
                             {"name": "models/gemini-embedding-001"},
                         ]
                     },

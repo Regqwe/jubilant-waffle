@@ -4,26 +4,59 @@
   const meta = document.querySelector('meta[name="zn-token"]');
   const TOKEN = meta ? meta.getAttribute("content") || "" : "";
   let ws = null;
+  let wsHbTimer = null;
+  let wsConnectedOnce = false;
 
   let activeTab = "blocking";
   let refreshInFlight = false;
   let currentMode = "focus";
   let currentCensorMode = "strict_hide";
+  let currentWidgetMode = "pet";
   let exploreActive = false;
   let netOnline = false;
   let activeLogCategory = "";
+
+  const EXCLUSION_KINDS = new Set(["allowed_domain", "allowed_url_pattern", "allowed_app"]);
 
   let cachedLogEntries = [];
   let cachedRules = [];
   let cachedSamples = [];
   let cachedBlockedItems = [];
   let sampleScopes = {};
+  const sampleCropCache = new Map();
+  let exploreSession = null;
   let loadedMaskPhotoSig = null;
 
   let lastStatusSnapshot = null;
+  let lastPolicySnapshot = null;
   let lastBudgetSnapshot = null;
+  let lastTimerSnapshot = null;
   let recentLocalActionUntil = 0;
   const scopedTimers = {};
+  let abstractTestSeq = 0;
+  let abstractTestController = null;
+  let coreStateEpoch = 0;
+  let coreRefreshSeq = 0;
+  let coreRefreshController = null;
+  let coreMutationSeq = 0;
+  let coreMutationInFlight = 0;
+
+  function invalidateCoreRefresh() {
+    coreStateEpoch += 1;
+    coreRefreshSeq += 1;
+    if (coreRefreshController) {
+      try {
+        coreRefreshController.abort();
+      } catch (_) {}
+      coreRefreshController = null;
+    }
+    for (const key of ["core", "reconcile"]) {
+      if (scopedTimers[key]) {
+        clearTimeout(scopedTimers[key]);
+        delete scopedTimers[key];
+      }
+    }
+  }
 
   function markLocalAction(ms = 420) {
     recentLocalActionUntil = Math.max(recentLocalActionUntil, Date.now() + ms);
@@ -228,13 +261,107 @@
     const pBtn = document.getElementById("btnTogglePet");
     if (fBtn) fBtn.classList.toggle("active", Boolean(agent.frame_visible));
     if (pBtn) pBtn.classList.toggle("active", agent.pet_visible !== false);
+
+    if (agent.pet_widget_mode) {
+      currentWidgetMode = agent.pet_widget_mode === "timer" ? "timer" : "pet";
+    }
+    const isTimerWidget = currentWidgetMode === "timer";
+    const labelTxt = isTimerWidget ? "Виджет: Таймер" : "Виджет: Питомец";
+    for (const id of ["btnSwitchWidgetMode", "btnTimerToggleWidget", "btnToggleWidgetModeSettings"]) {
+      const btn = document.getElementById(id);
+      if (btn) {
+        btn.textContent = labelTxt;
+        btn.classList.toggle("active", isTimerWidget);
+      }
+    }
+  }
+
+  function renderTimerUI(snap) {
+    if (!snap || typeof snap !== "object") return;
+    lastTimerSnapshot = snap;
+    const phase = String(snap.phase || "idle");
+    const running = Boolean(snap.running);
+    const paused = Boolean(snap.paused);
+    const formatted = String(snap.formatted || "25:00");
+    const progress = Math.max(0, Math.min(100, Number(snap.progress || 0) * 100));
+
+    const clockNode = document.getElementById("timerClock");
+    if (clockNode) clockNode.textContent = formatted;
+
+    const phaseBadge = document.getElementById("timerPhaseBadge");
+    if (phaseBadge) {
+      phaseBadge.classList.remove("focus", "break", "paused");
+      if (paused) {
+        phaseBadge.textContent = phase === "break" ? "Перерыв · пауза таймера" : "Фокус · пауза таймера";
+        phaseBadge.classList.add("paused");
+      } else if (phase === "break") {
+        phaseBadge.textContent = "Перерыв · фильтр на паузе";
+        phaseBadge.classList.add("break");
+      } else if (phase === "focus") {
+        phaseBadge.textContent = "Фокус активен";
+        phaseBadge.classList.add("focus");
+      } else {
+        phaseBadge.textContent = "Ожидание";
+      }
+    }
+
+    const sessBadge = document.getElementById("timerSessionsBadge");
+    if (sessBadge) {
+      sessBadge.textContent = `Сессий: ${Number(snap.completed_focus_sessions || 0)}`;
+    }
+
+    const fill = document.getElementById("timerProgressFill");
+    if (fill) {
+      fill.style.width = `${progress.toFixed(1)}%`;
+      fill.classList.toggle("warn", phase === "break");
+    }
+
+    const hdrBadge = document.getElementById("headerTimerBadge");
+    if (hdrBadge) {
+      if (phase === "idle") {
+        hdrBadge.classList.add("hidden");
+      } else {
+        hdrBadge.classList.remove("hidden");
+        const prefix = phase === "break" ? "Перерыв" : "Фокус";
+        hdrBadge.textContent = `${prefix} ${formatted}`;
+      }
+    }
+
+    const btnPauseResume = document.getElementById("btnTimerPauseResume");
+    if (btnPauseResume) {
+      btnPauseResume.disabled = phase === "idle";
+      btnPauseResume.textContent = paused ? "Продолжить" : "Пауза";
+    }
+    const btnStop = document.getElementById("btnTimerStop");
+    if (btnStop) {
+      btnStop.disabled = phase === "idle";
+    }
+
+    if (snap.focus_minutes !== undefined) setFieldIfIdle("cfgTimerFocusMin", snap.focus_minutes);
+    if (snap.break_minutes !== undefined) setFieldIfIdle("cfgTimerBreakMin", snap.break_minutes);
+
+    const chkAutoBreak = document.getElementById("chkTimerAutoBreak");
+    if (chkAutoBreak && document.activeElement !== chkAutoBreak && snap.auto_start_break !== undefined) {
+      chkAutoBreak.checked = Boolean(snap.auto_start_break);
+    }
+    const chkAutoFocus = document.getElementById("chkTimerAutoFocus");
+    if (chkAutoFocus && document.activeElement !== chkAutoFocus && snap.auto_start_focus !== undefined) {
+      chkAutoFocus.checked = Boolean(snap.auto_start_focus);
+    }
+    const chkPauseOnBreak = document.getElementById("chkTimerPauseOnBreak");
+    if (chkPauseOnBreak && document.activeElement !== chkPauseOnBreak && snap.pause_filtering_on_break !== undefined) {
+      chkPauseOnBreak.checked = Boolean(snap.pause_filtering_on_break);
+    }
   }
 
   function applyNetworkUI(netStatus) {
     netOnline = Boolean(netStatus && netStatus.network_worker_online);
+    const ctrl = (netStatus && netStatus.controller) || {};
+    const activeMode = String((netStatus && netStatus.active_mode) || ctrl.active_mode || "");
+    const isLocal = netOnline && activeMode === "local";
     const quickNetBtn = document.getElementById("btnQuickNet");
     if (quickNetBtn) {
-      quickNetBtn.textContent = netOnline ? "Сеть: Вкл" : "Сеть: Выкл";
+      quickNetBtn.textContent = isLocal ? "Сеть: WinDivert" : netOnline ? "Сеть: Вкл" : "Сеть: Выкл";
       quickNetBtn.classList.toggle("ok-active", netOnline);
     }
     const netBtn = document.getElementById("btnNetToggle");
@@ -243,24 +370,58 @@
       netBtn.classList.toggle("danger", netOnline);
       netBtn.classList.toggle("primary", !netOnline);
     }
-    const ctrl = (netStatus && netStatus.controller) || {};
     const vpns = Array.isArray(netStatus && netStatus.vpn_adapters) ? netStatus.vpn_adapters : [];
+    const hasVpn = vpns.length > 0;
+    const wdBtn = document.getElementById("btnNetWinDivert");
+    if (wdBtn) {
+      wdBtn.textContent = isLocal
+        ? "WinDivert: Вкл"
+        : hasVpn
+          ? "WinDivert (конфликт с TUN-VPN)"
+          : "WinDivert (в обход расширений)";
+      wdBtn.classList.toggle("ok-active", isLocal);
+      wdBtn.disabled = isLocal || hasVpn || (netStatus && netStatus.windivert_available === false);
+    }
+    const spBtn = document.getElementById("btnNetSysProxy");
+    const isSysProxy = netOnline && !isLocal;
+    if (spBtn) {
+      spBtn.textContent = isSysProxy ? "Системный прокси: Вкл" : "Системный прокси";
+      spBtn.classList.toggle("ok-active", isSysProxy);
+      spBtn.disabled = isSysProxy;
+    }
     const vpnTxt = vpns.length
       ? vpns.map((v) => `${v.name} (${v.description})`).join(", ")
       : "активный TUN/VPN не обнаружен";
+    const bypassed = Array.isArray(netStatus && netStatus.bypassed_proxy_hosts) ? netStatus.bypassed_proxy_hosts : [];
+    const bypassTxt = bypassed.length ? ` · прокси без MITM: ${bypassed.slice(0, 4).join(", ")}` : "";
     const upTxt = ctrl.upstream_proxy ? ` · upstream: ${ctrl.upstream_proxy}` : "";
     const statusNode = document.getElementById("netStatusLine");
     if (statusNode) {
-      statusNode.textContent = netOnline
-        ? `Перехват АКТИВЕН (${ctrl.listen_host || "127.0.0.1"}:${ctrl.listen_port || 8080}${upTxt}) · VPN: ${vpnTxt}`
-        : `Перехват выключен · VPN: ${vpnTxt}`;
+      if (isLocal) {
+        statusNode.textContent = `Перехват АКТИВЕН (WinDivert · только 80/443, прокси/VPN в обход${bypassTxt}) · VPN: ${vpnTxt}`;
+      } else if (netOnline) {
+        statusNode.textContent = `Перехват АКТИВЕН (${ctrl.listen_host || "127.0.0.1"}:${ctrl.listen_port || 8080}${upTxt}) · VPN: ${vpnTxt}`;
+      } else {
+        statusNode.textContent = `Сетевой прокси выключен · Встроенный фильтр браузера работает напрямую поверх VPN (${vpnTxt})`;
+      }
     }
     const ca = (netStatus && netStatus.ca) || {};
+    const proxyExts = Array.isArray(netStatus && netStatus.proxy_extensions) ? netStatus.proxy_extensions : [];
     const caNode = document.getElementById("netCaLine");
     if (caNode) {
-      caNode.textContent = ca.windows_current_user_root_trusted
+      const caTxt = ca.windows_current_user_root_trusted
         ? "HTTPS CA: доверен в Windows CurrentUser\\Root"
         : "HTTPS CA: не установлен (установится автоматически при включении)";
+      if (isLocal) {
+        caNode.textContent = `${caTxt} · HTTP/HTTPS/SOCKS-прокси, DNS и VPN-порты пропускаются напрямую без MITM`;
+      } else if (hasVpn && proxyExts.length) {
+        caNode.textContent = `${caTxt} · Браузер фильтруется напрямую (экранный слой ZeroNoise поверх VPN и прокси-расширений, без WinDivert)`;
+      } else if (proxyExts.length) {
+        const names = proxyExts.map((x) => `${x.name} (${x.browser})`).slice(0, 3).join(", ");
+        caNode.textContent = `${caTxt} · Прокси-расширение (${names}) обходит 127.0.0.1:8080 — встроенный фильтр браузера работает поверх него`;
+      } else {
+        caNode.textContent = caTxt;
+      }
     }
   }
 
@@ -308,6 +469,23 @@
     if (stagesLine) {
       stagesLine.textContent = stages.length ? stages.join(" → ") : "—";
     }
+    const localEmb = (modelsData && modelsData.local_embedder) || {};
+    const embLine = document.getElementById("localEmbedStatusLine");
+    const embBtn = document.getElementById("btnDownloadLocalEmbed");
+    if (embLine) {
+      if (localEmb.ready) {
+        embLine.textContent = `Локальный ONNX-эмбеддер: АКТИВЕН (${localEmb.preset || "rubert-tiny2"}, dim=${localEmb.dim || 312}, ${localEmb.onnx_mb || 0} МБ, $0)`;
+      } else if (localEmb.runtime_available) {
+        embLine.textContent = `Локальный ONNX-эмбеддер: не скачан (${localEmb.preset || "rubert-tiny2"}, ~30 МБ)`;
+      } else {
+        embLine.textContent = "Локальный ONNX-эмбеддер: нужен onnxruntime + tokenizers";
+      }
+    }
+    if (embBtn) {
+      embBtn.classList.toggle("hidden", Boolean(localEmb.ready));
+      embBtn.disabled = localEmb.runtime_available === false;
+    }
+
     list.replaceChildren();
     const models = Array.isArray(modelsData && modelsData.models) ? modelsData.models : [];
     if (!models.length) {
@@ -320,10 +498,10 @@
       const head = el("div", "preview-title");
       const kindCls = m.kind === "llm" || m.kind === "decision" ? "messages" : m.kind === "ocr" ? "region" : "";
       head.appendChild(el("span", `scope-pill ${kindCls}`, String(m.kind || "").toUpperCase()));
-      const extraTag = m.kind === "ocr" ? (m.is_local ? " [local]" : " [cloud]") : "";
+      const extraTag = m.kind === "ocr" || m.kind === "embedding" ? (m.is_local ? " [local]" : " [cloud]") : "";
       head.appendChild(document.createTextNode(`${m.provider}${extraTag}${m.active ? " (активен)" : ""}`));
       head.appendChild(
-        el("span", m.configured ? "scope-pill messages" : "risk-pill", m.configured ? "готов" : "нет ключа")
+        el("span", m.configured ? "scope-pill messages" : "risk-pill", m.configured ? "готов" : m.is_local ? "не скачан" : "нет ключа")
       );
       col.appendChild(head);
 
@@ -370,15 +548,126 @@
 
   function updateExploreButton() {
     const btn = document.getElementById("btnToggleExplore");
+    const quickBtn = document.getElementById("btnQuickExplore");
     const hint = document.getElementById("exploreHintText");
+    if (quickBtn) {
+      quickBtn.classList.toggle("warn-active", exploreActive);
+      quickBtn.textContent = exploreActive ? "Исследование: Вкл" : "Исследование";
+    }
     if (!btn) return;
     btn.classList.toggle("warn-active", exploreActive);
-    btn.textContent = exploreActive ? "Остановить (Esc)" : "Исследование";
+    btn.textContent = exploreActive ? "Остановить Alt (Esc)" : "Включить Alt-выбор";
     if (hint) {
       hint.textContent = exploreActive
-        ? "Идёт исследование: зажмите Alt на любом окне, Alt+Колесо меняет уровень блока, Alt+Клик выбирает"
-        : "Зажмите Alt и наведите на блок · Alt+Колесо: глубина (сообщение/лента/панель) · Alt+Клик: выбрать";
+        ? "Alt активен: зажмите Alt на любом окне, Alt+Колесо — размер, Alt+Клик — добавить в контекст чата"
+        : "Зажмите Alt и кликните/обведите блок · Alt+Колесо: размер · затем напишите ИИ ниже";
     }
+  }
+
+  function renderExploreSession(snap) {
+    exploreSession = snap || null;
+    const log = document.getElementById("exploreChatLog");
+    const meta = document.getElementById("exploreSessionMeta");
+    const btnRollback = document.getElementById("btnExploreRollback");
+    if (!log) return;
+
+    const appliedCount = Number((snap && snap.applied_count) || 0);
+    if (meta) {
+      const sid = (snap && snap.session_id) || "новая";
+      meta.textContent = `Сессия ${sid} · применено: ${appliedCount} · контекст правил и Alt-блоков`;
+    }
+    if (btnRollback) {
+      btnRollback.classList.toggle("hidden", appliedCount <= 0);
+      btnRollback.textContent = `Откатить (${appliedCount})`;
+    }
+
+    log.replaceChildren();
+    const msgs = Array.isArray(snap && snap.messages) ? snap.messages : [];
+    if (!msgs.length) {
+      log.appendChild(
+        el(
+          "div",
+          "muted",
+          "Нажмите «Включить Alt-выбор», зажмите Alt и кликните любой блок/сообщение — затем опишите здесь, что нужно убрать или оставить."
+        )
+      );
+      return;
+    }
+
+    const stagedById = {};
+    for (const stAct of Array.isArray(snap && snap.staged_actions) ? snap.staged_actions : []) {
+      if (stAct && stAct.action_id) stagedById[stAct.action_id] = stAct;
+    }
+
+    for (const m of msgs) {
+      const role = m.role === "user" ? "user" : "assistant";
+      const bubble = el("div", `chat-msg ${role}`);
+      bubble.appendChild(el("div", "", m.text || ""));
+
+      if (role === "assistant") {
+        const metaParts = [];
+        if (m.provider) metaParts.push(m.provider);
+        if (m.model) metaParts.push(m.model);
+        if (m.latency_ms) metaParts.push(`${m.latency_ms} мс`);
+        if (metaParts.length) {
+          bubble.appendChild(el("div", "chat-meta", metaParts.join(" · ")));
+        }
+
+        const actions = Array.isArray(m.proposed_actions) ? m.proposed_actions : [];
+        if (actions.length) {
+          const actBox = el("div", "chat-actions-list");
+          const unappliedIds = [];
+          for (const rawAct of actions) {
+            const liveAct = stagedById[rawAct.action_id] || rawAct;
+            const isApplied = Boolean(liveAct.applied);
+            if (!isApplied) unappliedIds.push(liveAct.action_id);
+            const aRow = el("div", `chat-action-row${isApplied ? " applied" : ""}`);
+            const infoSpan = el("span", "", `[${liveAct.action}] ${liveAct.label}`);
+            const applyOne = el("button", isApplied ? "btn-sm ok-active" : "btn-sm primary", isApplied ? "Применено" : "Применить");
+            applyOne.type = "button";
+            applyOne.disabled = isApplied;
+            applyOne.addEventListener("click", withBusy(applyOne, async () => {
+              await applyExploreActions([liveAct.action_id]);
+            }));
+            aRow.append(infoSpan, applyOne);
+            actBox.appendChild(aRow);
+          }
+          if (unappliedIds.length > 1) {
+            const btnAll = el("button", "btn-sm primary", `Применить все (${unappliedIds.length})`);
+            btnAll.type = "button";
+            btnAll.addEventListener("click", withBusy(btnAll, async () => {
+              await applyExploreActions(unappliedIds);
+            }));
+            actBox.appendChild(btnAll);
+          }
+          bubble.appendChild(actBox);
+        }
+      }
+      log.appendChild(bubble);
+    }
+    log.scrollTop = log.scrollHeight;
+  }
+
+  async function applyExploreActions(actionIds) {
+    markLocalAction();
+    const res = await api("/api/explore/apply", {
+      method: "POST",
+      body: JSON.stringify({ action_ids: actionIds }),
+    });
+    const okCnt = (res.applied || []).length;
+    const errCnt = (res.errors || []).length;
+    const bannerTxt = errCnt
+      ? `Применено: ${okCnt}, ошибок: ${errCnt} (${res.errors[0].error || ""})`
+      : `Применено действий: ${okCnt}`;
+    showBanner("exploreActionBanner", bannerTxt, errCnt === 0);
+    await Promise.all([refreshExploreSession(), refreshRules(), refreshCore()]);
+  }
+
+  async function refreshExploreSession() {
+    try {
+      const snap = await api("/api/explore/session");
+      renderExploreSession(snap);
+    } catch (_) {}
   }
 
   function collapseLogEntries(entries) {
@@ -524,47 +813,13 @@
       metaCol.appendChild(el("div", "muted", `${label} (${s.pixel_w}×${s.pixel_h})`));
 
       const btnRow = el("div", "btn-row");
-      const scopeBtn = el(
-        "button",
-        `btn-sm sample-scope-btn ${curScope === "messages" ? "ok-active" : "warn-active"}`,
-        curScope === "messages" ? "Сообщения" : "Весь блок"
+      btnRow.append(
+        el(
+          "span",
+          `scope-pill ${curScope === "messages" ? "messages" : "region"}`,
+          `#${s.id} · ${curScope === "messages" ? "Сообщения" : "Область"}`
+        )
       );
-      scopeBtn.type = "button";
-      scopeBtn.addEventListener("click", () => {
-        sampleScopes[s.id] = sampleScopes[s.id] === "messages" ? "region" : "messages";
-        renderSamples(cachedSamples);
-      });
-
-      const addRegionBtn = el("button", "btn-sm primary", "В правило");
-      addRegionBtn.type = "button";
-      addRegionBtn.addEventListener("click", withBusy(addRegionBtn, async () => {
-        markLocalAction();
-        const scope = sampleScopes[s.id] || "region";
-        const payload = {
-          process: s.process_name || "",
-          title_contains: "",
-          rx: Number(s.rx || 0),
-          ry: Number(s.ry || 0),
-          rw: Number(s.rw || 0),
-          rh: Number(s.rh || 0),
-          scope,
-          label: (s.uia_name || s.uia_control_type || "область").slice(0, 60),
-        };
-        await api("/api/rules", {
-          method: "POST",
-          body: JSON.stringify({
-            kind: "blocked_window_region",
-            value: JSON.stringify(payload),
-            origin: "user",
-            confidence: 1.0,
-            reason: `Выбрано инспектором (${scope})`,
-          }),
-        });
-        showBanner("policySaveResultBox", `Правило области для ${s.process_name} добавлено.`, true);
-        await refreshRules();
-      }));
-
-      btnRow.append(scopeBtn, addRegionBtn);
       metaCol.appendChild(btnRow);
 
       const btnDel = el("button", "btn-sm danger", "×");
@@ -586,68 +841,99 @@
     }
   }
 
+  function buildRuleRow(r) {
+    const human = r.human || {};
+    const row = el("div", "list-item");
+    const textCol = el("div", "rule-text-col");
+    const titleRow = el("div", "preview-title");
+    const scopeCls = human.scope === "messages"
+      ? "messages"
+      : human.scope === "region"
+        ? "region"
+        : human.scope === "allow"
+          ? "allow"
+          : "";
+    titleRow.appendChild(el("span", `scope-pill ${scopeCls}`, human.badge || r.kind));
+    const stateTag = r.enabled ? "" : "[на паузе] ";
+    titleRow.appendChild(document.createTextNode(`${stateTag}${human.title || `${r.kind} → ${r.value}`}`));
+    textCol.appendChild(titleRow);
+    if (human.detail) textCol.appendChild(el("div", "muted", human.detail));
+    const det = el("details", "rule-raw");
+    det.appendChild(el("summary", "", "Техническое правило"));
+    det.appendChild(el("code", "", `${r.kind}: ${r.value}`));
+    textCol.appendChild(det);
+
+    const acts = el("div", "list-actions");
+    const btnToggle = el("button", "btn-sm", r.enabled ? "Пауза" : "Вкл");
+    btnToggle.type = "button";
+    btnToggle.addEventListener("click", async () => {
+      markLocalAction();
+      const nextEnabled = !r.enabled;
+      cachedRules = cachedRules.map((x) => (x.id === r.id ? { ...x, enabled: nextEnabled } : x));
+      renderRules(cachedRules);
+      try {
+        await api(`/api/rules/${r.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ enabled: nextEnabled }),
+        });
+      } catch (err) {
+        showError(err.message);
+        await refreshRules();
+      }
+    });
+    const btnDel = el("button", "btn-sm danger", "Удалить");
+    btnDel.type = "button";
+    btnDel.addEventListener("click", async () => {
+      markLocalAction();
+      cachedRules = cachedRules.filter((x) => x.id !== r.id);
+      renderRules(cachedRules);
+      try {
+        await api(`/api/rules/${r.id}`, { method: "DELETE" });
+      } catch (err) {
+        showError(err.message);
+        await refreshRules();
+      }
+    });
+    acts.append(btnToggle, btnDel);
+    row.append(textCol, acts);
+    return row;
+  }
+
   function renderRules(rules) {
     cachedRules = Array.isArray(rules) ? rules : [];
+    const exclusionsList = document.getElementById("exclusionsList");
+    const exclusionsBadge = document.getElementById("exclusionsCountBadge");
     const list = document.getElementById("rulesList");
+    const rulesBadge = document.getElementById("rulesCountBadge");
+
+    const exclusionRules = cachedRules.filter((r) => EXCLUSION_KINDS.has(r.kind));
+    const blockingRules = cachedRules.filter((r) => !EXCLUSION_KINDS.has(r.kind));
+
+    if (exclusionsBadge) exclusionsBadge.textContent = String(exclusionRules.length);
+    if (exclusionsList) {
+      exclusionsList.replaceChildren();
+      if (!exclusionRules.length) {
+        exclusionsList.appendChild(
+          el("div", "muted", "Исключений пока нет. Добавьте ссылку на сайт, домен или приложение (.exe).")
+        );
+      } else {
+        for (const r of exclusionRules) exclusionsList.appendChild(buildRuleRow(r));
+      }
+    }
+
     if (!list) return;
     list.replaceChildren();
-    document.getElementById("rulesCountBadge").textContent = String(cachedRules.length);
+    if (rulesBadge) rulesBadge.textContent = String(blockingRules.length);
 
-    if (!cachedRules.length) {
-      list.appendChild(el("div", "muted", "Правил пока нет. Добавьте правило выше или выберите область через «Исследование»."));
+    if (!blockingRules.length) {
+      list.appendChild(
+        el("div", "muted", "Правил блокировки пока нет. Откройте «Исследование (ИИ)» и опишите или выделите через Alt, что нужно скрыть.")
+      );
       return;
     }
 
-    for (const r of cachedRules) {
-      const human = r.human || {};
-      const row = el("div", "list-item");
-      const textCol = el("div", "rule-text-col");
-      const titleRow = el("div", "preview-title");
-      const scopeCls = human.scope === "messages" ? "messages" : human.scope === "region" ? "region" : "";
-      titleRow.appendChild(el("span", `scope-pill ${scopeCls}`, human.badge || r.kind));
-      const stateTag = r.enabled ? "" : "[на паузе] ";
-      titleRow.appendChild(document.createTextNode(`${stateTag}${human.title || `${r.kind} → ${r.value}`}`));
-      textCol.appendChild(titleRow);
-      if (human.detail) textCol.appendChild(el("div", "muted", human.detail));
-      const det = el("details", "rule-raw");
-      det.appendChild(el("summary", "", "Техническое правило"));
-      det.appendChild(el("code", "", `${r.kind}: ${r.value}`));
-      textCol.appendChild(det);
-
-      const acts = el("div", "list-actions");
-      const btnToggle = el("button", "btn-sm", r.enabled ? "Пауза" : "Вкл");
-      btnToggle.type = "button";
-      btnToggle.addEventListener("click", async () => {
-        markLocalAction();
-        const nextEnabled = !r.enabled;
-        cachedRules = cachedRules.map((x) => (x.id === r.id ? { ...x, enabled: nextEnabled } : x));
-        renderRules(cachedRules);
-        try {
-          await api(`/api/rules/${r.id}`, {
-            method: "PATCH",
-            body: JSON.stringify({ enabled: nextEnabled }),
-          });
-        } catch (err) {
-          showError(err.message);
-          await refreshRules();
-        }
-      });
-      const btnDel = el("button", "btn-sm danger", "Удалить");
-      btnDel.type = "button";
-      btnDel.addEventListener("click", async () => {
-        markLocalAction();
-        cachedRules = cachedRules.filter((x) => x.id !== r.id);
-        renderRules(cachedRules);
-        try {
-          await api(`/api/rules/${r.id}`, { method: "DELETE" });
-        } catch (err) {
-          showError(err.message);
-          await refreshRules();
-        }
-      });
-      acts.append(btnToggle, btnDel);
-      row.append(textCol, acts);
-      list.appendChild(row);
+    for (const r of blockingRules) {
+      list.appendChild(buildRuleRow(r));
     }
   }
 
@@ -725,12 +1011,14 @@
       const bRecheck = el("button", "btn-sm", "Перепроверить");
       bRecheck.type = "button";
       bRecheck.addEventListener("click", withBusy(bRecheck, async () => {
+        recheckBox.classList.remove("hidden", "block");
+        recheckBox.textContent = "Проверка...";
         const res = await api("/api/blocking/test-abstract", {
           method: "POST",
           body: JSON.stringify({
             text: c.title || c.reason || appDom,
             app_or_domain: appDom,
-            description: document.getElementById("blockDescriptionInput").value.trim(),
+            description: "",
           }),
         });
         recheckBox.classList.remove("hidden", "block");
@@ -744,6 +1032,32 @@
       row.append(main, acts);
       list.appendChild(row);
     }
+  }
+
+  function renderPolicySummary(status, policy) {
+    const box = document.getElementById("policySummaryBox");
+    if (!box) return;
+    const promptTxt = String((policy && policy.custom_prompt) || "").trim();
+    const cats = Array.isArray(policy && policy.blocked_categories) ? policy.blocked_categories : [];
+    const allowed = Array.isArray(policy && policy.allowed_topics) ? policy.allowed_topics : [];
+    const sem = (status && status.semantic_memory) || {};
+    const vecTotal = Number(sem.total_vectors || 0);
+    if (!promptTxt && !cats.length && !allowed.length && vecTotal <= 0) {
+      box.replaceChildren();
+      box.classList.add("hidden");
+      return;
+    }
+    box.replaceChildren();
+    box.classList.remove("hidden", "err-banner");
+    box.classList.add("ok-banner");
+    if (promptTxt) {
+      box.appendChild(el("div", "", `Инструкция ИИ: ${promptTxt}`));
+    }
+    const meta = [];
+    if (cats.length) meta.push(`Категории блока: ${cats.slice(0, 8).join(", ")}${cats.length > 8 ? "…" : ""}`);
+    if (allowed.length) meta.push(`Разрешено: ${allowed.slice(0, 6).join(", ")}${allowed.length > 6 ? "…" : ""}`);
+    meta.push(`Эмбеддингов в памяти: ${vecTotal} (dim=${sem.dim || 0})`);
+    box.appendChild(el("div", "muted", meta.join(" · ")));
   }
 
   function renderKeyTestResult(data) {
@@ -776,38 +1090,109 @@
     renderKeyTestResult(data);
   }
 
-  async function refreshCore() {
-    const [status, policy, winCfg] = await Promise.all([
-      api("/api/status"),
-      api("/api/policy"),
-      api("/api/windows/config"),
-    ]);
-    showError("");
-    document.getElementById("hubDot").classList.add("online");
-    lastStatusSnapshot = status;
-    currentMode = status.mode || policy.mode || "focus";
-    currentCensorMode = status.censorship_mode || policy.censorship_mode || "strict_hide";
+  async function refreshCore(opts = {}) {
+    if (coreRefreshController) {
+      try {
+        coreRefreshController.abort();
+      } catch (_) {}
+    }
+    const reqSeq = ++coreRefreshSeq;
+    const reqEpoch = coreStateEpoch;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    coreRefreshController = controller;
+    const reqOpts = controller ? { signal: controller.signal } : {};
+
+    try {
+      const [status, policy, winCfg] = await Promise.all([
+        api("/api/status", reqOpts),
+        api("/api/policy", reqOpts),
+        api("/api/windows/config", reqOpts),
+      ]);
+      if (reqSeq !== coreRefreshSeq || reqEpoch !== coreStateEpoch || coreMutationInFlight > 0) {
+        return;
+      }
+      if (!opts || opts.clearError !== false) {
+        showError("");
+      }
+      document.getElementById("hubDot").classList.add("online");
+      lastStatusSnapshot = status;
+      lastPolicySnapshot = policy;
+      currentMode = status.mode || policy.mode || "focus";
+      currentCensorMode = status.censorship_mode || policy.censorship_mode || "strict_hide";
+      renderHeaderState();
+      applyWindowsConfigUI(winCfg);
+      applyAgentConfigUI(status.agent || {});
+      if (status.timer) renderTimerUI(status.timer);
+
+      const enginesList = status.engines || [];
+      const googleInfo = enginesList.find((e) => e.provider === "google");
+      const oaiInfo = enginesList.find((e) => e.provider === "openai_compat");
+      const gTxt = googleInfo && googleInfo.configured ? `google: ${googleInfo.key_masked}` : "google: нет ключа";
+      const oTxt = oaiInfo && oaiInfo.configured ? `openai: ${oaiInfo.key_masked || "ok"}` : "openai: нет";
+      document.getElementById("engineKeysStatus").textContent = `${gTxt} · ${oTxt}`;
+
+      const activeEngine = policy.active_engine || "google";
+      setFieldIfIdle("cfgActiveEngine", activeEngine);
+      const prof = (policy.engines || {})[activeEngine] || {};
+      setFieldIfIdle("cfgDecisionModel", prof.decision_model || "");
+      setFieldIfIdle("cfgTextModel", prof.text_model || "");
+      setFieldIfIdle("cfgVisionModel", prof.vision_model || "");
+      setFieldIfIdle("cfgEmbedModel", prof.embed_model || "");
+      setFieldIfIdle("cfgThinkingLevel", prof.thinking_level || "MINIMAL");
+      renderPolicySummary(status, policy);
+      renderBudgetAndFunnel(status.funnel, lastBudgetSnapshot);
+    } catch (err) {
+      if ((err && err.name === "AbortError") || reqSeq !== coreRefreshSeq || reqEpoch !== coreStateEpoch) {
+        return;
+      }
+      throw err;
+    } finally {
+      if (coreRefreshController === controller) {
+        coreRefreshController = null;
+      }
+    }
+  }
+
+  async function mutatePolicyState(patch, optimisticFn, rollbackFn) {
+    markLocalAction();
+    const mutSeq = ++coreMutationSeq;
+    coreMutationInFlight += 1;
+    invalidateCoreRefresh();
+    if (typeof optimisticFn === "function") optimisticFn();
     renderHeaderState();
-    applyWindowsConfigUI(winCfg);
-    applyAgentConfigUI(status.agent || {});
 
-    const enginesList = status.engines || [];
-    const googleInfo = enginesList.find((e) => e.provider === "google");
-    const oaiInfo = enginesList.find((e) => e.provider === "openai_compat");
-    const gTxt = googleInfo && googleInfo.configured ? `google: ${googleInfo.key_masked}` : "google: нет ключа";
-    const oTxt = oaiInfo && oaiInfo.configured ? `openai: ${oaiInfo.key_masked || "ok"}` : "openai: нет";
-    document.getElementById("engineKeysStatus").textContent = `${gTxt} · ${oTxt}`;
-
-    const activeEngine = policy.active_engine || "google";
-    setFieldIfIdle("cfgActiveEngine", activeEngine);
-    const prof = (policy.engines || {})[activeEngine] || {};
-    setFieldIfIdle("cfgDecisionModel", prof.decision_model || "");
-    setFieldIfIdle("cfgTextModel", prof.text_model || "");
-    setFieldIfIdle("cfgVisionModel", prof.vision_model || "");
-    setFieldIfIdle("cfgEmbedModel", prof.embed_model || "");
-    setFieldIfIdle("cfgThinkingLevel", prof.thinking_level || "MINIMAL");
-    setFieldIfIdle("blockDescriptionInput", policy.custom_prompt || "");
-    renderBudgetAndFunnel(status.funnel, lastBudgetSnapshot);
+    let failedLatest = false;
+    try {
+      const updated = await api("/api/policy", {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      });
+      if (mutSeq === coreMutationSeq && updated && typeof updated === "object") {
+        lastPolicySnapshot = updated;
+        if (updated.mode) currentMode = String(updated.mode);
+        if (updated.censorship_mode) currentCensorMode = String(updated.censorship_mode);
+        if (lastStatusSnapshot && typeof lastStatusSnapshot === "object") {
+          lastStatusSnapshot = {
+            ...lastStatusSnapshot,
+            mode: currentMode,
+            censorship_mode: currentCensorMode,
+          };
+        }
+        renderHeaderState();
+      }
+    } catch (err) {
+      failedLatest = mutSeq === coreMutationSeq;
+      if (failedLatest) {
+        if (typeof rollbackFn === "function") rollbackFn();
+        renderHeaderState();
+        showError(err && err.message ? err.message : String(err));
+      }
+    } finally {
+      coreMutationInFlight = Math.max(0, coreMutationInFlight - 1);
+    }
+    if (failedLatest) {
+      refreshCore({ clearError: false }).catch(() => {});
+    }
   }
 
   async function refreshRules() {
@@ -815,9 +1200,28 @@
     renderRules(rules.rules || []);
   }
 
+  async function refreshTimer() {
+    try {
+      const snap = await api("/api/timer");
+      renderTimerUI(snap);
+    } catch (_) {}
+  }
+
   async function refreshSamples() {
-    const samplesData = await api("/api/inspector/samples?limit=30");
-    renderSamples(samplesData.samples || []);
+    const metaData = await api("/api/inspector/samples?limit=30&include_crop=false");
+    const rows = Array.isArray(metaData && metaData.samples) ? metaData.samples : [];
+    const hasUncached = rows.some((s) => !sampleCropCache.has(s.id));
+    if (hasUncached && rows.length) {
+      const fullData = await api("/api/inspector/samples?limit=30&include_crop=true");
+      const fullRows = Array.isArray(fullData && fullData.samples) ? fullData.samples : [];
+      for (const s of fullRows) {
+        if (s.crop_b64) sampleCropCache.set(s.id, s.crop_b64);
+      }
+      renderSamples(fullRows);
+      return;
+    }
+    const merged = rows.map((s) => ({ ...s, crop_b64: sampleCropCache.get(s.id) || "" }));
+    renderSamples(merged);
   }
 
   async function refreshBlockedRecent() {
@@ -857,9 +1261,11 @@
         refreshCore(),
         refreshRules(),
         refreshSamples(),
+        refreshExploreSession(),
         refreshBlockedRecent(),
         refreshNetwork(),
         refreshBudgetAndRuntime(),
+        refreshTimer(),
       ]);
       if (activeTab === "logs") {
         await refreshLogs();
@@ -876,24 +1282,58 @@
     activeTab = tab;
     const map = {
       blocking: ["tabBtnBlocking", "tabBlocking"],
+      explore: ["tabBtnExplore", "tabExplore"],
       logs: ["tabBtnLogs", "tabLogs"],
       settings: ["tabBtnSettings", "tabSettings"],
     };
     for (const [k, [btnId, paneId]] of Object.entries(map)) {
-      document.getElementById(btnId).classList.toggle("active", k === tab);
-      document.getElementById(paneId).classList.toggle("active", k === tab);
+      const btn = document.getElementById(btnId);
+      const pane = document.getElementById(paneId);
+      if (btn) btn.classList.toggle("active", k === tab);
+      if (pane) pane.classList.toggle("active", k === tab);
     }
-    if (tab === "logs") {
+    if (tab === "blocking") {
+      Promise.all([refreshCore(), refreshRules()]).catch((e) => showError(e.message));
+    } else if (tab === "explore") {
+      Promise.all([refreshSamples(), refreshExploreSession()]).catch((e) => showError(e.message));
+    } else if (tab === "logs") {
       Promise.all([refreshLogs(), refreshBlockedRecent(), refreshNetwork()]).catch((e) => showError(e.message));
     } else if (tab === "settings") {
       refreshBudgetAndRuntime().catch((e) => showError(e.message));
     }
   }
 
+  function scheduleStateReconcile() {
+    scheduleScoped("reconcile", () => Promise.all([refreshCore(), refreshNetwork()]), 250);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      scheduleStateReconcile();
+    }
+  });
+  window.addEventListener("focus", scheduleStateReconcile);
+
   function connectHubWs() {
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const url = `${proto}://${location.host}/ws/hub?worker=shell_ui&role=shell&topics=*&token=${encodeURIComponent(TOKEN)}`;
     ws = new WebSocket(url);
+    ws.onopen = () => {
+      const dot = document.getElementById("hubDot");
+      if (dot) dot.classList.add("online");
+      if (wsHbTimer) clearInterval(wsHbTimer);
+      wsHbTimer = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: "heartbeat", payload: {} }));
+          } catch (_) {}
+        }
+      }, 20000);
+      if (wsConnectedOnce) {
+        refreshAll();
+      }
+      wsConnectedOnce = true;
+    };
     ws.onmessage = (ev) => {
       let msg = null;
       try {
@@ -908,6 +1348,12 @@
         appendLiveLogEntry(payload);
         return;
       }
+      if (etype === "inspector.start") {
+        exploreActive = true;
+        updateExploreButton();
+        if (activeTab !== "explore") switchTab("explore");
+        return;
+      }
       if (etype === "inspector.stopped") {
         exploreActive = false;
         updateExploreButton();
@@ -918,11 +1364,44 @@
         scheduleScoped("samples", refreshSamples, 120);
         return;
       }
+      if (etype === "worker.registered" || etype === "worker.offline") {
+        if (String(payload.worker_id || "") === "network_mitm") {
+          scheduleScoped("network", refreshNetwork, 80);
+        }
+        return;
+      }
+      if (etype === "semantic.updated") {
+        if (lastStatusSnapshot && typeof lastStatusSnapshot === "object") {
+          lastStatusSnapshot = { ...lastStatusSnapshot, semantic_memory: payload };
+          renderPolicySummary(lastStatusSnapshot, lastPolicySnapshot);
+        }
+        scheduleScoped("core", refreshCore, 180);
+        return;
+      }
       if (etype === "policy.updated") {
-        if (Date.now() >= recentLocalActionUntil && payload.mode) {
-          currentMode = String(payload.mode || currentMode);
-          currentCensorMode = String(payload.censorship_mode || currentCensorMode);
-          renderHeaderState();
+        const isRemote = Date.now() >= recentLocalActionUntil;
+        if (coreMutationInFlight === 0) {
+          invalidateCoreRefresh();
+          if (payload.mode || payload.censorship_mode) {
+            if (payload.mode) currentMode = String(payload.mode);
+            if (payload.censorship_mode) currentCensorMode = String(payload.censorship_mode);
+            if (lastStatusSnapshot && typeof lastStatusSnapshot === "object") {
+              lastStatusSnapshot = {
+                ...lastStatusSnapshot,
+                mode: currentMode,
+                censorship_mode: currentCensorMode,
+              };
+            }
+            if (lastPolicySnapshot && typeof lastPolicySnapshot === "object") {
+              lastPolicySnapshot = {
+                ...lastPolicySnapshot,
+                mode: currentMode,
+                censorship_mode: currentCensorMode,
+              };
+            }
+            renderHeaderState();
+          }
+          scheduleScoped("core", refreshCore, isRemote ? 150 : 450);
         }
         return;
       }
@@ -940,38 +1419,70 @@
         }
         return;
       }
+      if (etype === "timer.updated" || etype === "timer.phase_changed") {
+        renderTimerUI(payload);
+        return;
+      }
       if (etype === "budget.updated") {
         renderBudgetAndFunnel(null, { usage: payload });
         renderHeaderState();
         return;
       }
       if (etype === "rules.updated") {
-        if (Date.now() >= recentLocalActionUntil) {
+        const isRemote = Date.now() >= recentLocalActionUntil;
+        if (isRemote) {
           scheduleScoped("rules", refreshRules, 150);
         }
+        scheduleScoped("core", refreshCore, isRemote ? 180 : 450);
         return;
       }
       if (etype === "decision.blocked" || etype === "event.blocked") {
         if (activeTab === "logs") {
           scheduleScoped("blocked_recent", refreshBlockedRecent, 320);
         }
+        scheduleScoped("core", refreshCore, 450);
         return;
       }
       if (etype.startsWith("network.")) {
-        scheduleScoped("network", refreshNetwork, 200);
+        scheduleScoped("network", refreshNetwork, 80);
       }
     };
     ws.onclose = () => {
+      if (wsHbTimer) {
+        clearInterval(wsHbTimer);
+        wsHbTimer = null;
+      }
+      const dot = document.getElementById("hubDot");
+      if (dot) dot.classList.remove("online");
       setTimeout(connectHubWs, 2500);
     };
+  }
+
+  async function toggleExploreMode({ openTab = false } = {}) {
+    markLocalAction();
+    const next = !exploreActive;
+    exploreActive = next;
+    updateExploreButton();
+    if (next && openTab) {
+      switchTab("explore");
+    }
+    try {
+      await api(next ? "/api/inspector/session/start" : "/api/inspector/session/stop", { method: "POST" });
+    } catch (err) {
+      exploreActive = !next;
+      updateExploreButton();
+      showError(err.message);
+    }
   }
 
   async function toggleNetwork() {
     markLocalAction();
     showError("");
     const wasOnline = netOnline;
-    netOnline = !wasOnline;
-    applyNetworkUI({ network_worker_online: netOnline, controller: {}, vpn_adapters: [], ca: {} });
+    const statusNode = document.getElementById("netStatusLine");
+    if (!wasOnline && statusNode) {
+      statusNode.textContent = "Запуск перехвата (если откроется окно UAC — подтвердите WinDivert)...";
+    }
     try {
       if (wasOnline) {
         await api("/api/network/stop", { method: "POST" });
@@ -979,47 +1490,94 @@
         const res = await api("/api/network/start", { method: "POST" });
         if (!res.started && res.error) {
           showError(res.error);
+        } else if (res.fallback_from === "local" && res.fallback_reason) {
+          showError(`WinDivert не запущен (${res.fallback_reason}) — включён системный прокси 127.0.0.1:8080`);
         }
       }
+    } catch (err) {
+      showError(err && err.message ? err.message : String(err));
+    } finally {
+      await refreshNetwork();
+    }
+  }
+
+  async function startWinDivert() {
+    markLocalAction();
+    showError("");
+    const statusNode = document.getElementById("netStatusLine");
+    if (statusNode) {
+      statusNode.textContent = "Подтвердите окно UAC для перехвата браузеров на уровне ядра (WinDivert)...";
+    }
+    try {
+      const res = await api("/api/network/start-uac", { method: "POST" });
+      if (!res.started && res.error) {
+        showError(res.error);
+      }
+    } catch (err) {
+      showError(err && err.message ? err.message : String(err));
+    } finally {
+      await refreshNetwork();
+    }
+  }
+
+  async function startSysProxy() {
+    markLocalAction();
+    showError("");
+    const statusNode = document.getElementById("netStatusLine");
+    if (statusNode) {
+      statusNode.textContent = "Запуск системного прокси 127.0.0.1:8080 (без драйвера WinDivert)...";
+    }
+    try {
+      const res = await api("/api/network/start", {
+        method: "POST",
+        body: JSON.stringify({ mode: "system_proxy" }),
+      });
+      if (!res.started && res.error) {
+        showError(res.error);
+      }
+    } catch (err) {
+      showError(err && err.message ? err.message : String(err));
     } finally {
       await refreshNetwork();
     }
   }
 
   document.getElementById("tabBtnBlocking").addEventListener("click", () => switchTab("blocking"));
+  document.getElementById("tabBtnExplore").addEventListener("click", () => switchTab("explore"));
   document.getElementById("tabBtnLogs").addEventListener("click", () => switchTab("logs"));
   document.getElementById("tabBtnSettings").addEventListener("click", () => switchTab("settings"));
+  document.getElementById("btnQuickExplore").addEventListener("click", () => toggleExploreMode({ openTab: true }));
 
   document.getElementById("btnTogglePause").addEventListener("click", async () => {
-    markLocalAction();
     const prevMode = currentMode;
     const nextMode = currentMode === "paused" ? "focus" : "paused";
-    currentMode = nextMode;
-    renderHeaderState();
-    try {
-      await api("/api/policy", { method: "PUT", body: JSON.stringify({ mode: nextMode }) });
-    } catch (err) {
-      currentMode = prevMode;
-      renderHeaderState();
-      showError(err.message);
-    }
+    await mutatePolicyState(
+      { mode: nextMode },
+      () => { currentMode = nextMode; },
+      () => { currentMode = prevMode; }
+    );
   });
 
   document.getElementById("modeSelect").addEventListener("change", async (e) => {
-    markLocalAction();
+    const prevMode = currentMode;
     const nextMode = e.target.value;
-    currentMode = nextMode;
-    renderHeaderState();
-    try {
-      await api("/api/policy", { method: "PUT", body: JSON.stringify({ mode: nextMode }) });
-    } catch (err) {
-      showError(err.message);
-      await refreshCore();
-    }
+    await mutatePolicyState(
+      { mode: nextMode },
+      () => { currentMode = nextMode; },
+      () => { currentMode = prevMode; }
+    );
   });
 
   document.getElementById("btnQuickNet").addEventListener("click", toggleNetwork);
   document.getElementById("btnNetToggle").addEventListener("click", toggleNetwork);
+  const btnNetWinDivert = document.getElementById("btnNetWinDivert");
+  if (btnNetWinDivert) {
+    btnNetWinDivert.addEventListener("click", withBusy(btnNetWinDivert, startWinDivert));
+  }
+  const btnNetSysProxy = document.getElementById("btnNetSysProxy");
+  if (btnNetSysProxy) {
+    btnNetSysProxy.addEventListener("click", withBusy(btnNetSysProxy, startSysProxy));
+  }
 
   document.getElementById("btnCollapseDrawer").addEventListener("click", async () => {
     markLocalAction();
@@ -1036,17 +1594,12 @@
     ["cenFull", "focus_full"],
   ]) {
     document.getElementById(btnId).addEventListener("click", async () => {
-      markLocalAction();
       const prev = currentCensorMode;
-      currentCensorMode = cenMode;
-      renderHeaderState();
-      try {
-        await api("/api/policy", { method: "PUT", body: JSON.stringify({ censorship_mode: cenMode }) });
-      } catch (err) {
-        currentCensorMode = prev;
-        renderHeaderState();
-        showError(err.message);
-      }
+      await mutatePolicyState(
+        { censorship_mode: cenMode },
+        () => { currentCensorMode = cenMode; },
+        () => { currentCensorMode = prev; }
+      );
     });
   }
 
@@ -1054,6 +1607,7 @@
   const slider = document.getElementById("maskOpacitySlider");
   const pushOpacity = () => {
     markLocalAction();
+    invalidateCoreRefresh();
     return api("/api/windows/config", {
       method: "PUT",
       body: JSON.stringify({ mask_opacity: Number(slider.value) / 100.0 }),
@@ -1079,6 +1633,7 @@
   const darkSlider = document.getElementById("maskDarknessSlider");
   const pushDarkness = () => {
     markLocalAction();
+    invalidateCoreRefresh();
     return api("/api/windows/config", {
       method: "PUT",
       body: JSON.stringify({ mask_darkness: Number(darkSlider.value) / 100.0 }),
@@ -1140,6 +1695,7 @@
     const file = maskPhotoInput.files && maskPhotoInput.files[0];
     if (!file) return;
     markLocalAction(800);
+    invalidateCoreRefresh();
     showError("");
     try {
       const b64 = await convertImageFileToPngBase64(file);
@@ -1163,6 +1719,7 @@
 
   document.getElementById("chkMaskPhotoEnabled").addEventListener("change", async (e) => {
     markLocalAction();
+    invalidateCoreRefresh();
     const enabled = Boolean(e.target.checked);
     try {
       const updated = await api("/api/windows/config", {
@@ -1178,6 +1735,7 @@
 
   document.getElementById("btnClearMaskPhoto").addEventListener("click", async () => {
     markLocalAction();
+    invalidateCoreRefresh();
     loadedMaskPhotoSig = "";
     applyWindowsConfigUI({
       mask_opacity: Number(slider.value) / 100.0,
@@ -1188,84 +1746,244 @@
     await api("/api/windows/mask-image", { method: "DELETE" });
   });
 
-  const btnSaveAbstractPrompt = document.getElementById("btnSaveAbstractPrompt");
-  btnSaveAbstractPrompt.addEventListener("click", withBusy(btnSaveAbstractPrompt, async () => {
-    markLocalAction();
-    const promptVal = document.getElementById("blockDescriptionInput").value.trim();
-    await api("/api/policy", {
-      method: "PUT",
-      body: JSON.stringify({ custom_prompt: promptVal }),
+  const btnOpenExploreFromBlocking = document.getElementById("btnOpenExploreFromBlocking");
+  if (btnOpenExploreFromBlocking) {
+    btnOpenExploreFromBlocking.addEventListener("click", () => {
+      switchTab("explore");
+      const inp = document.getElementById("exploreChatInput");
+      if (inp) inp.focus();
     });
-    showBanner("policySaveResultBox", promptVal ? "Инструкция ИИ сохранена и активна." : "Инструкция ИИ очищена.", true);
-  }));
+  }
 
-  document.getElementById("btnToggleExplore").addEventListener("click", async () => {
-    markLocalAction();
-    const next = !exploreActive;
-    exploreActive = next;
-    updateExploreButton();
-    try {
-      await api(next ? "/api/inspector/session/start" : "/api/inspector/session/stop", { method: "POST" });
-    } catch (err) {
-      exploreActive = !next;
-      updateExploreButton();
-      showError(err.message);
-    }
-  });
+  document.getElementById("btnToggleExplore").addEventListener("click", () => toggleExploreMode({ openTab: false }));
 
   document.getElementById("btnClearSamples").addEventListener("click", async () => {
     markLocalAction();
     sampleScopes = {};
+    sampleCropCache.clear();
     renderSamples([]);
-    document.getElementById("policySaveResultBox").classList.add("hidden");
     await api("/api/inspector/samples", { method: "DELETE" });
   });
 
+  const btnExploreSend = document.getElementById("btnExploreSend");
+  const exploreChatInput = document.getElementById("exploreChatInput");
+  const sendExploreMessage = withBusy(btnExploreSend, async () => {
+    const msg = (exploreChatInput && exploreChatInput.value || "").trim();
+    if (!msg) return;
+    exploreChatInput.value = "";
+    await api("/api/explore/chat", {
+      method: "POST",
+      body: JSON.stringify({ message: msg, include_images: true }),
+    });
+    await refreshExploreSession();
+  });
+  if (btnExploreSend) {
+    btnExploreSend.addEventListener("click", sendExploreMessage);
+  }
+  if (exploreChatInput) {
+    exploreChatInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        sendExploreMessage();
+      }
+    });
+  }
+
+  const btnExploreReset = document.getElementById("btnExploreReset");
+  if (btnExploreReset) {
+    btnExploreReset.addEventListener("click", withBusy(btnExploreReset, async () => {
+      const snap = await api("/api/explore/session/reset", {
+        method: "POST",
+        body: JSON.stringify({ clear_samples: false }),
+      });
+      const ban = document.getElementById("exploreActionBanner");
+      if (ban) ban.classList.add("hidden");
+      renderExploreSession(snap);
+    }));
+  }
+
+  const btnExploreRollback = document.getElementById("btnExploreRollback");
+  if (btnExploreRollback) {
+    btnExploreRollback.addEventListener("click", withBusy(btnExploreRollback, async () => {
+      markLocalAction();
+      invalidateCoreRefresh();
+      const res = await api("/api/explore/rollback", { method: "POST" });
+      showBanner("exploreActionBanner", `Откачено изменений сессии: ${res.rolled_back || 0}`, true);
+      await Promise.all([refreshExploreSession(), refreshRules(), refreshCore()]);
+    }));
+  }
+
+  const btnDownloadLocalEmbed = document.getElementById("btnDownloadLocalEmbed");
+  if (btnDownloadLocalEmbed) {
+    btnDownloadLocalEmbed.addEventListener("click", withBusy(btnDownloadLocalEmbed, async () => {
+      const line = document.getElementById("localEmbedStatusLine");
+      if (line) line.textContent = "Скачивание локальной ONNX-модели (rubert-tiny2)...";
+      const res = await api("/api/models/local-embed/download", { method: "POST" });
+      if (!res.ok) {
+        showError(res.error || "Не удалось скачать локальный эмбеддер");
+      }
+      await Promise.all([refreshBudgetAndRuntime(), refreshCore()]);
+    }));
+  }
+
+  function formatPhrasePreview(text, maxLen = 120) {
+    const clean = String(text || "").replace(/\s+/g, " ").trim();
+    return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+  }
+
   const btnTestAbstract = document.getElementById("btnTestAbstract");
-  btnTestAbstract.addEventListener("click", withBusy(btnTestAbstract, async () => {
-    const txt = document.getElementById("abstractTestInput").value.trim();
+  const abstractTestInput = document.getElementById("abstractTestInput");
+
+  async function runAbstractTest() {
+    const txt = (abstractTestInput && abstractTestInput.value || "").trim();
     if (!txt) return;
     const resBox = document.getElementById("abstractTestResult");
-    const res = await api("/api/blocking/test-abstract", {
-      method: "POST",
-      body: JSON.stringify({
-        text: txt,
-        description: document.getElementById("blockDescriptionInput").value.trim(),
-      }),
-    });
-    resBox.replaceChildren();
-    resBox.classList.remove("hidden", "ok-banner", "err-banner");
-    resBox.classList.add(res.verdict === "BLOCK" ? "err-banner" : "ok-banner");
-    const label = res.verdict === "BLOCK" ? "БУДЕТ ЗАБЛОКИРОВАНО" : "ПРОПУЩЕНО";
-    const msTxt = res.latency_ms ? ` · ${res.latency_ms} мс` : "";
-    resBox.appendChild(
-      el("div", "", `${label} [${res.layer}] · категория: ${res.category} (${Math.round((res.confidence || 0) * 100)}%)${msTxt}`)
-    );
-    if (res.reason) {
-      resBox.appendChild(el("div", "muted", res.reason));
+    const reqSeq = ++abstractTestSeq;
+    if (abstractTestController) {
+      try {
+        abstractTestController.abort();
+      } catch (_) {}
     }
-  }));
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    abstractTestController = controller;
 
-  const btnAddRule = document.getElementById("btnAddRule");
-  btnAddRule.addEventListener("click", withBusy(btnAddRule, async () => {
-    const kind = document.getElementById("ruleKindSelect").value;
-    const valInput = document.getElementById("ruleValueInput");
-    const val = valInput.value.trim();
-    if (!val) return;
-    markLocalAction();
-    await api("/api/rules", {
-      method: "POST",
-      body: JSON.stringify({
-        kind,
-        value: val,
-        origin: "user",
-        confidence: 1.0,
-        reason: "Добавлено вручную",
-      }),
+    showError("");
+    if (btnTestAbstract) {
+      btnTestAbstract.textContent = "Проверка...";
+      btnTestAbstract.setAttribute("aria-busy", "true");
+    }
+    if (resBox) {
+      resBox.replaceChildren();
+      resBox.classList.remove("hidden", "ok-banner", "err-banner");
+      resBox.classList.add("pending-banner");
+      resBox.dataset.state = "pending";
+      resBox.dataset.reqSeq = String(reqSeq);
+      resBox.setAttribute("aria-busy", "true");
+      resBox.appendChild(el("div", "", `Проверка: «${formatPhrasePreview(txt)}»...`));
+      resBox.appendChild(el("div", "muted", "Ожидание ответа классификатора (L0 → L1 → L2)..."));
+    }
+
+    try {
+      const res = await api("/api/blocking/test-abstract", {
+        method: "POST",
+        body: JSON.stringify({
+          text: txt,
+          description: "",
+        }),
+        signal: controller ? controller.signal : undefined,
+      });
+      if (reqSeq !== abstractTestSeq) return;
+      if (resBox) {
+        resBox.replaceChildren();
+        resBox.classList.remove("hidden", "pending-banner", "ok-banner", "err-banner");
+        resBox.classList.add(res.verdict === "BLOCK" ? "err-banner" : "ok-banner");
+        resBox.dataset.state = "done";
+        resBox.dataset.reqSeq = String(reqSeq);
+        resBox.removeAttribute("aria-busy");
+        const label = res.verdict === "BLOCK" ? "БУДЕТ ЗАБЛОКИРОВАНО" : "ПРОПУЩЕНО";
+        const msTxt = res.latency_ms ? ` · ${res.latency_ms} мс` : "";
+        resBox.appendChild(
+          el("div", "", `${label} [${res.layer}] · категория: ${res.category} (${Math.round((res.confidence || 0) * 100)}%)${msTxt}`)
+        );
+        resBox.appendChild(el("div", "muted", `Фраза: «${formatPhrasePreview(res.text || txt)}»`));
+        if (res.reason) {
+          resBox.appendChild(el("div", "muted", res.reason));
+        }
+      }
+    } catch (err) {
+      if (reqSeq !== abstractTestSeq || (err && err.name === "AbortError")) return;
+      const msg = err && err.message ? err.message : String(err);
+      if (resBox) {
+        resBox.replaceChildren();
+        resBox.classList.remove("hidden", "pending-banner", "ok-banner");
+        resBox.classList.add("err-banner");
+        resBox.dataset.state = "error";
+        resBox.dataset.reqSeq = String(reqSeq);
+        resBox.removeAttribute("aria-busy");
+        resBox.appendChild(el("div", "", `Ошибка проверки: ${msg}`));
+      }
+      showError(msg);
+    } finally {
+      if (reqSeq === abstractTestSeq) {
+        if (abstractTestController === controller) {
+          abstractTestController = null;
+        }
+        if (btnTestAbstract) {
+          btnTestAbstract.textContent = "Проверить";
+          btnTestAbstract.removeAttribute("aria-busy");
+        }
+      }
+    }
+  }
+
+  if (btnTestAbstract) {
+    btnTestAbstract.addEventListener("click", () => {
+      runAbstractTest();
     });
-    valInput.value = "";
-    await refreshRules();
-  }));
+  }
+  if (abstractTestInput) {
+    abstractTestInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        runAbstractTest();
+      }
+    });
+  }
+
+  async function runFullReset() {
+    const ok = window.confirm(
+      "Выполнить полный сброс? Будут удалены ВСЕ правила, эмбеддинги, промпт ИИ, выделенные блоки, кэш и история блокировок. API-ключи и сертификат сохранятся."
+    );
+    if (!ok) return;
+    markLocalAction(1200);
+    const res = await api("/api/system/full-reset", { method: "POST" });
+    sampleScopes = {};
+    sampleCropCache.clear();
+    cachedRules = [];
+    cachedSamples = [];
+    cachedBlockedItems = [];
+    cachedLogEntries = [];
+    renderRules([]);
+    renderSamples([]);
+    renderBlockedRecent({ items: [] });
+    renderLogsList();
+    abstractTestSeq += 1;
+    if (abstractTestController) {
+      try {
+        abstractTestController.abort();
+      } catch (_) {}
+      abstractTestController = null;
+    }
+    if (btnTestAbstract) {
+      btnTestAbstract.textContent = "Проверить";
+      btnTestAbstract.removeAttribute("aria-busy");
+    }
+    const absRes = document.getElementById("abstractTestResult");
+    if (absRes) {
+      absRes.replaceChildren();
+      absRes.classList.remove("pending-banner", "ok-banner", "err-banner");
+      absRes.classList.add("hidden");
+      absRes.removeAttribute("aria-busy");
+      delete absRes.dataset.state;
+    }
+    const expBan = document.getElementById("exploreActionBanner");
+    if (expBan) expBan.classList.add("hidden");
+    await refreshAll();
+    showBanner(
+      "policySummaryBox",
+      `Полный сброс выполнен: удалено правил ${res.rules_cleared || 0}, векторов ${res.vectors_cleared || 0}, событий ${res.events_cleared || 0}.`,
+      true
+    );
+  }
+
+  const btnFullReset = document.getElementById("btnFullReset");
+  if (btnFullReset) {
+    btnFullReset.addEventListener("click", withBusy(btnFullReset, runFullReset));
+  }
+  const btnFullResetSettings = document.getElementById("btnFullResetSettings");
+  if (btnFullResetSettings) {
+    btnFullResetSettings.addEventListener("click", withBusy(btnFullResetSettings, runFullReset));
+  }
 
   document.getElementById("btnClearAllRules").addEventListener("click", async () => {
     markLocalAction();
@@ -1395,13 +2113,138 @@
     }
   });
 
+  async function toggleWidgetMode() {
+    markLocalAction();
+    const prev = currentWidgetMode;
+    const next = currentWidgetMode === "timer" ? "pet" : "timer";
+    applyAgentConfigUI({ pet_widget_mode: next });
+    try {
+      const updated = await api("/api/agent/config", {
+        method: "PUT",
+        body: JSON.stringify({ pet_widget_mode: next }),
+      });
+      applyAgentConfigUI(updated);
+    } catch (err) {
+      applyAgentConfigUI({ pet_widget_mode: prev });
+      showError(err.message);
+    }
+  }
+
+  for (const wBtnId of ["btnSwitchWidgetMode", "btnTimerToggleWidget", "btnToggleWidgetModeSettings"]) {
+    const wBtn = document.getElementById(wBtnId);
+    if (wBtn) wBtn.addEventListener("click", toggleWidgetMode);
+  }
+
+  async function runTimerAction(action) {
+    markLocalAction();
+    showError("");
+    const snap = await api("/api/timer/action", {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    });
+    renderTimerUI(snap);
+    await refreshCore();
+  }
+
+  for (const [btnId, act] of [
+    ["btnTimerStartFocus", "start_focus"],
+    ["btnTimerStartBreak", "start_break"],
+    ["btnTimerPauseResume", "toggle_pause"],
+    ["btnTimerSkip", "skip"],
+    ["btnTimerStop", "stop"],
+  ]) {
+    const btn = document.getElementById(btnId);
+    if (btn) btn.addEventListener("click", withBusy(btn, () => runTimerAction(act)));
+  }
+
+  const btnSaveTimerCfg = document.getElementById("btnSaveTimerCfg");
+  if (btnSaveTimerCfg) {
+    btnSaveTimerCfg.addEventListener("click", withBusy(btnSaveTimerCfg, async () => {
+      markLocalAction();
+      const focusMin = Math.max(1, Math.min(240, Number(document.getElementById("cfgTimerFocusMin").value || 25)));
+      const breakMin = Math.max(1, Math.min(120, Number(document.getElementById("cfgTimerBreakMin").value || 5)));
+      const autoBreak = Boolean(document.getElementById("chkTimerAutoBreak").checked);
+      const autoFocus = Boolean(document.getElementById("chkTimerAutoFocus").checked);
+      const pauseOnBreak = Boolean(document.getElementById("chkTimerPauseOnBreak").checked);
+      const snap = await api("/api/timer/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          focus_minutes: focusMin,
+          break_minutes: breakMin,
+          auto_start_break: autoBreak,
+          auto_start_focus: autoFocus,
+          pause_filtering_on_break: pauseOnBreak,
+        }),
+      });
+      renderTimerUI(snap);
+    }));
+  }
+
+  const btnAddExclusion = document.getElementById("btnAddExclusion");
+  const exclusionValueInput = document.getElementById("exclusionValueInput");
+  const exclusionKindSelect = document.getElementById("exclusionKindSelect");
+
+  async function addExclusionRule() {
+    if (!exclusionValueInput || !exclusionKindSelect) return;
+    const rawVal = exclusionValueInput.value.trim();
+    if (!rawVal) return;
+    let kind = exclusionKindSelect.value || "allowed_url_pattern";
+    if (kind === "allowed_domain" && /^https?:\/\/[^/]+\/.+/i.test(rawVal)) {
+      kind = "allowed_url_pattern";
+      exclusionKindSelect.value = kind;
+    } else if (kind === "allowed_url_pattern" && rawVal.toLowerCase().endsWith(".exe") && !rawVal.includes("/")) {
+      kind = "allowed_app";
+      exclusionKindSelect.value = kind;
+    }
+    markLocalAction();
+    await api("/api/rules", {
+      method: "POST",
+      body: JSON.stringify({
+        kind,
+        value: rawVal,
+        origin: "user",
+        confidence: 1.0,
+        reason: "Исключение пользователя (полный пропуск)",
+      }),
+    });
+    exclusionValueInput.value = "";
+    await Promise.all([refreshRules(), refreshCore()]);
+  }
+
+  if (btnAddExclusion) {
+    btnAddExclusion.addEventListener("click", withBusy(btnAddExclusion, addExclusionRule));
+  }
+  if (exclusionValueInput) {
+    exclusionValueInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        addExclusionRule().catch((e) => showError(e.message));
+      }
+    });
+  }
+
   document.getElementById("btnClearCache").addEventListener("click", async () => {
     await api("/api/cache/clear", { method: "POST" });
   });
 
-  document.getElementById("btnQuitApp").addEventListener("click", async () => {
-    await api("/api/app/shutdown", { method: "POST" });
-  });
+  async function quitApplication() {
+    markLocalAction(2000);
+    try {
+      await api("/api/app/shutdown", { method: "POST" });
+    } catch (_) {}
+    try {
+      window.close();
+    } catch (_) {}
+  }
+
+  const btnHeaderQuit = document.getElementById("btnHeaderQuit");
+  if (btnHeaderQuit) {
+    btnHeaderQuit.addEventListener("click", withBusy(btnHeaderQuit, quitApplication));
+  }
+  const btnQuitApp = document.getElementById("btnQuitApp");
+  if (btnQuitApp) {
+    btnQuitApp.addEventListener("click", withBusy(btnQuitApp, quitApplication));
+  }
 
   updateExploreButton();
   refreshAll();

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from zeronoise.core.domain.scoring import (
     SemanticVerdict,
@@ -29,13 +29,29 @@ if TYPE_CHECKING:
 class SemanticMemoryService:
     """Manages topic seeds, user feedback vectors, and distilled AI examples with dynamic embed_dim sync."""
 
-    def __init__(self, vector_store: VectorStorePort, *, dim: int = 256) -> None:
+    def __init__(
+        self,
+        vector_store: VectorStorePort,
+        *,
+        dim: int = 256,
+        on_change: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self.store = vector_store
         self.dim = int(dim)
+        self._on_change = on_change
         self._lock = threading.RLock()
         self._records: list[VectorRecord] = []
         self._topic_fingerprint: str = self.store.get_meta("topic_seed_fingerprint", "")
         self.reload()
+
+    def _notify_change(self) -> None:
+        cb = self._on_change
+        if cb is None:
+            return
+        try:
+            cb(self.metrics())
+        except Exception:
+            pass
 
     def ensure_dim(self, dim: int) -> None:
         target = max(16, int(dim))
@@ -45,6 +61,7 @@ class SemanticMemoryService:
             self.dim = target
             self._topic_fingerprint = ""
         self.reload()
+        self._notify_change()
 
     def reload(self) -> None:
         with self._lock:
@@ -108,6 +125,7 @@ class SemanticMemoryService:
         )
         with self._lock:
             self._records.append(rec)
+        self._notify_change()
         return vid
 
     def remove_entry(self, vector_id: int) -> bool:
@@ -115,7 +133,19 @@ class SemanticMemoryService:
         if deleted:
             with self._lock:
                 self._records = [r for r in self._records if r.id != vector_id]
+            self._notify_change()
         return deleted
+
+    def clear_all(self) -> int:
+        clear_fn = getattr(self.store, "clear_all", None)
+        removed = int(clear_fn()) if callable(clear_fn) else 0
+        with self._lock:
+            had_records = bool(self._records)
+            self._records = []
+            self._topic_fingerprint = ""
+        if removed > 0 or had_records:
+            self._notify_change()
+        return removed
 
     async def ensure_topic_seeds(
         self,
@@ -124,8 +154,11 @@ class SemanticMemoryService:
         profile: EngineProfile,
         model_router: ModelRouterPort,
     ) -> bool:
-        self.ensure_dim(profile.embed_dim)
-        fp = policy.topic_fingerprint(profile.embed_model, profile.embed_dim)
+        eff_dim = model_router.effective_embed_dim(profile.embed_dim)
+        emb_provider = model_router.get_embedding()
+        eff_model = getattr(emb_provider, "preset", "") or profile.embed_model
+        self.ensure_dim(eff_dim)
+        fp = policy.topic_fingerprint(eff_model, eff_dim)
         with self._lock:
             has_seeds = any(r.origin == "topic_seed" for r in self._records)
             if has_seeds and self._topic_fingerprint == fp:
@@ -146,8 +179,8 @@ class SemanticMemoryService:
 
         emb_resp = await model_router.embed_batch(
             [txt for _, txt in seed_specs],
-            model=profile.embed_model,
-            dim=profile.embed_dim,
+            model=eff_model,
+            dim=eff_dim,
             task_type="CLASSIFICATION",
         )
         if emb_resp is None or len(emb_resp.vectors) != len(seed_specs):
@@ -184,6 +217,7 @@ class SemanticMemoryService:
         with self._lock:
             self._records = [r for r in self._records if r.origin != "topic_seed"] + new_recs
             self._topic_fingerprint = fp
+        self._notify_change()
         return True
 
     def predict(self, vec: list[float], *, policy: PolicyConfig) -> SemanticVerdict:
@@ -204,6 +238,48 @@ class SemanticMemoryService:
                 "topic_vectors": by_origin.get("topic_seed", 0),
                 "topic_fingerprint": self._topic_fingerprint[:12],
             }
+
+    async def migrate_and_prune_dim(
+        self,
+        *,
+        target_dim: int,
+        model_router: ModelRouterPort,
+        model_name: str = "",
+        reembed_user: bool = True,
+    ) -> dict[str, int]:
+        """Re-embeds user feedback from older dimensions into target_dim (0 cloud cost when local) and prunes stale rows."""
+        dim = max(16, int(target_dim))
+        self.ensure_dim(dim)
+        migrated = 0
+        if reembed_user and model_router.is_configured("embedding"):
+            old_user_rows = await asyncio.to_thread(self.store.list_user_entries_other_dim, dim)
+            if old_user_rows:
+                inputs = [
+                    str(r.get("text") or "").strip()
+                    for r in old_user_rows
+                ]
+                emb_resp = await model_router.embed_batch(
+                    inputs,
+                    model=model_name,
+                    dim=dim,
+                    task_type="CLASSIFICATION",
+                )
+                if emb_resp is not None and len(emb_resp.vectors) == len(old_user_rows):
+                    for row, vec in zip(old_user_rows, emb_resp.vectors):
+                        await asyncio.to_thread(
+                            self.add_entry,
+                            text=str(row.get("text") or ""),
+                            domain_or_app=str(row.get("domain_or_app") or ""),
+                            label=str(row.get("label") or "BLOCK"),
+                            weight=float(row.get("weight") or 2.0),
+                            origin="user",
+                            vec=vec,
+                        )
+                        migrated += 1
+        pruned = await asyncio.to_thread(self.store.delete_other_dims, dim)
+        if pruned > 0 and migrated == 0:
+            self._notify_change()
+        return {"dim": dim, "reembedded_user": migrated, "pruned_stale": pruned}
 
 
 class FeedbackService:
@@ -236,7 +312,8 @@ class FeedbackService:
 
         policy = self.policy_store.get_policy()
         profile = policy.active_profile()
-        self.semantic.ensure_dim(profile.embed_dim)
+        eff_dim = self.model_router.effective_embed_dim(profile.embed_dim)
+        self.semantic.ensure_dim(eff_dim)
 
         if not self.model_router.is_configured("embedding"):
             return {
@@ -248,11 +325,14 @@ class FeedbackService:
                 "semantic_memory": self.semantic.metrics(),
             }
 
-        embed_text = f"{domain or app} | {clean_text}".strip(" |")
+        # Embed pure content text (without domain/app prefix) so rubert-tiny2 generalizes cleanly across apps
+        embed_text = clean_text
+        emb_provider = self.model_router.get_embedding()
+        eff_model = getattr(emb_provider, "preset", "") or profile.embed_model
         emb_resp = await self.model_router.embed_batch(
             [embed_text],
-            model=profile.embed_model,
-            dim=profile.embed_dim,
+            model=eff_model,
+            dim=eff_dim,
             task_type="CLASSIFICATION",
         )
         if emb_resp is None or not emb_resp.vectors:
@@ -261,7 +341,7 @@ class FeedbackService:
                 "status": "embed_failed",
                 "embedded": False,
                 "vector_id": None,
-                "provider": profile.provider,
+                "provider": emb_provider.provider_id,
                 "reason": tel.get("last_error") or "Не удалось получить эмбеддинг",
                 "semantic_memory": self.semantic.metrics(),
             }
@@ -280,7 +360,7 @@ class FeedbackService:
             "status": "trained",
             "embedded": True,
             "vector_id": vector_id,
-            "provider": profile.provider,
+            "provider": emb_resp.provider,
             "desired_action": desired_action,
             "cache_cleared": cleared,
             "semantic_memory": self.semantic.metrics(),

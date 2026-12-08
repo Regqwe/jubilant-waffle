@@ -6,7 +6,9 @@ import argparse
 import ctypes
 import json
 import multiprocessing
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import threading
@@ -24,6 +26,8 @@ from zeronoise.adapters.windows.win32_common import (
     find_window_by_title_substring,
     focus_window,
     release_single_instance_mutex,
+    set_app_user_model_id,
+    set_window_icon,
 )
 from zeronoise.config import ConfigManager
 from zeronoise.runtime_paths import (
@@ -100,6 +104,13 @@ def _open_deck_fallback(base_url: str, data_dir: Path) -> None:
             stderr=subprocess.DEVNULL,
             close_fds=True,
         )
+        ico_p = resource_path("assets", "zeronoise.ico")
+        for _ in range(15):
+            time.sleep(0.15)
+            hwnd = find_window_by_title_substring("ZeroNoise Deck", process_name="msedge.exe")
+            if hwnd:
+                set_window_icon(hwnd, ico_p)
+                break
         return
     webbrowser.open(url)
 
@@ -116,6 +127,7 @@ def run_self_test() -> dict[str, Any]:
         "mitmproxy_rs_importable": False,
         "windivert_sys_exists": False,
         "windows_redirector_exists": False,
+        "local_onnx_runtime_available": False,
     }
     try:
         import mitmproxy  # noqa: F401
@@ -138,6 +150,15 @@ def run_self_test() -> dict[str, Any]:
         ).exists()
     except Exception as exc:
         checks["mitmproxy_rs_error"] = f"{type(exc).__name__}: {exc}"
+
+    try:
+        import numpy  # noqa: F401
+        import onnxruntime  # noqa: F401
+        import tokenizers  # noqa: F401
+
+        checks["local_onnx_runtime_available"] = True
+    except Exception as exc:
+        checks["local_onnx_error"] = f"{type(exc).__name__}: {exc}"
 
     ok = all(
         bool(checks[k])
@@ -190,6 +211,8 @@ def _run_launcher(args: argparse.Namespace, cfg_mgr: ConfigManager) -> int:
     from zeronoise.adapters.windows.inproc_client import InProcessCoreClient
     from zeronoise.bootstrap import build_container
 
+    set_app_user_model_id("ZeroNoise.Desktop.App")
+
     rt = cfg_mgr.get_runtime()
     net_cfg = cfg_mgr.get_network()
     base_url = f"http://{rt.host}:{rt.port}"
@@ -212,6 +235,14 @@ def _run_launcher(args: argparse.Namespace, cfg_mgr: ConfigManager) -> int:
     )
 
     shutdown_event = threading.Event()
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, lambda *_a: shutdown_event.set())
+            except Exception:
+                pass
+
     container = build_container(config_manager=cfg_mgr)
     container.shutdown_callbacks.append(shutdown_event.set)
     if recovered:
@@ -224,7 +255,7 @@ def _run_launcher(args: argparse.Namespace, cfg_mgr: ConfigManager) -> int:
         port=rt.port,
         log_level="warning",
         access_log=False,
-        timeout_graceful_shutdown=2,
+        timeout_graceful_shutdown=1,
     )
     server = uvicorn.Server(uvi_config)
     server_thread = threading.Thread(target=server.run, name="ZeroNoiseCoreHTTP", daemon=True)
@@ -242,6 +273,10 @@ def _run_launcher(args: argparse.Namespace, cfg_mgr: ConfigManager) -> int:
     if not ready:
         server.should_exit = True
         server_thread.join(timeout=3.0)
+        try:
+            container.db.close()
+        except Exception:
+            pass
         release_single_instance_mutex(mutex_handle)
         return 1
 
@@ -288,10 +323,14 @@ def _run_launcher(args: argparse.Namespace, cfg_mgr: ConfigManager) -> int:
                 container,
                 worker_id="shell_heavy",
                 role="shell",
-                topics=["policy", "agent", "shell", "budget", "audit", "decisions", "config"],
+                topics=["policy", "agent", "shell", "budget", "audit", "decisions", "config", "timer"],
             )
             inproc_clients.append(shell_client)
-            shell_runner = DesktopShellRunner(env=cfg_mgr.env, core_client=shell_client)
+            shell_runner = DesktopShellRunner(
+                env=cfg_mgr.env,
+                core_client=shell_client,
+                on_shutdown_requested=shutdown_event.set,
+            )
             t_sh = threading.Thread(target=shell_runner.run, name="ZeroNoiseShell", daemon=True)
             t_sh.start()
             worker_threads.append(t_sh)
@@ -313,7 +352,7 @@ def _run_launcher(args: argparse.Namespace, cfg_mgr: ConfigManager) -> int:
                 _open_deck_fallback(base_url, cfg_mgr.data_dir)
 
         while not shutdown_event.is_set() and server_thread.is_alive():
-            shutdown_event.wait(timeout=0.5)
+            shutdown_event.wait(timeout=0.35)
         return 0
     except KeyboardInterrupt:
         return 0
@@ -330,15 +369,24 @@ def _run_launcher(args: argparse.Namespace, cfg_mgr: ConfigManager) -> int:
         except Exception:
             pass
         for t in worker_threads:
-            t.join(timeout=2.5)
+            t.join(timeout=2.0)
         for c in inproc_clients:
             try:
                 c.close()
             except Exception:
                 pass
         server.should_exit = True
-        server_thread.join(timeout=4.0)
+        server_thread.join(timeout=1.5)
+        if server_thread.is_alive():
+            server.force_exit = True
+            server_thread.join(timeout=1.5)
+        try:
+            container.db.close()
+        except Exception:
+            pass
         release_single_instance_mutex(mutex_handle)
+        if is_frozen():
+            os._exit(0)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -371,6 +419,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-sensors", action="store_true")
     parser.add_argument("--with-network", action="store_true")
     parser.add_argument("--no-open-deck", action="store_true")
+    parser.add_argument("--mode", choices=["", "local", "system_proxy"], default="")
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -429,7 +478,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.role == "net":
         from zeronoise.adapters.network.proxy import run_inprocess_mitm
 
-        return run_inprocess_mitm()
+        return run_inprocess_mitm(mode_override=args.mode or None)
 
     if args.role in {"net-status", "net-ca-install", "net-ca-remove"}:
         from zeronoise import net_cli

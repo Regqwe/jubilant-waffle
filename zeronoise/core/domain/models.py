@@ -19,8 +19,13 @@ RuleKind = Literal[
     "hard_block_domain",
     "blocked_domain",
     "allowed_domain",
+    "allowed_url_pattern",
+    "allowed_app",
     "blocked_url_pattern",
     "blocked_keyword",
+    "blocked_app",
+    "blocked_title_regex",
+    "blocked_channel",
     "blocked_window_region",
 ]
 VALID_RULE_KINDS: frozenset[str] = frozenset(
@@ -28,8 +33,13 @@ VALID_RULE_KINDS: frozenset[str] = frozenset(
         "hard_block_domain",
         "blocked_domain",
         "allowed_domain",
+        "allowed_url_pattern",
+        "allowed_app",
         "blocked_url_pattern",
         "blocked_keyword",
+        "blocked_app",
+        "blocked_title_regex",
+        "blocked_channel",
         "blocked_window_region",
     }
 )
@@ -832,9 +842,23 @@ def describe_rule_human(kind: str, value: str, reason: str = "") -> dict[str, An
         }
     if k == "allowed_domain":
         return {
-            "title": f"Разрешён сайт {val}",
-            "detail": clean_reason or "Белый список: ресурс никогда не блокируется автоматически.",
-            "badge": "Исключение",
+            "title": f"Исключение сайта: {val}",
+            "detail": clean_reason or "Полное исключение сайта: прокси, DOM-инъекция, экранные маски и ИИ-проверка отключены.",
+            "badge": "Исключение (сайт)",
+            "scope": "allow",
+        }
+    if k == "allowed_url_pattern":
+        return {
+            "title": f"Исключение ссылки: {val}",
+            "detail": clean_reason or "Полное исключение URL/пути: страница и карточки на ней не фильтруются.",
+            "badge": "Исключение (URL)",
+            "scope": "allow",
+        }
+    if k == "allowed_app":
+        return {
+            "title": f"Исключение приложения: {val}",
+            "detail": clean_reason or "Полное исключение приложения: UIA-сканирование, маски и ИИ-проверка отключены.",
+            "badge": "Исключение (приложение)",
             "scope": "allow",
         }
     if k == "blocked_url_pattern":
@@ -850,6 +874,27 @@ def describe_rule_human(kind: str, value: str, reason: str = "") -> dict[str, An
             "detail": clean_reason or "Скрываются карточки и сообщения с этим триггером.",
             "badge": "Слово",
             "scope": "keyword",
+        }
+    if k == "blocked_app":
+        return {
+            "title": f"Блокировка приложения {val}",
+            "detail": clean_reason or "Окно этого приложения перекрывается маской, когда оно на переднем плане.",
+            "badge": "Приложение",
+            "scope": "app",
+        }
+    if k == "blocked_title_regex":
+        return {
+            "title": f"Блок окна/вкладки по заголовку «{val}»",
+            "detail": clean_reason or "Скрываются окна и вкладки, чей заголовок совпадает с регулярным выражением.",
+            "badge": "Заголовок",
+            "scope": "title",
+        }
+    if k == "blocked_channel":
+        return {
+            "title": f"Блокировка канала/автора «{val}»",
+            "detail": clean_reason or "Скрываются сообщения, карточки и окна этого канала или автора.",
+            "badge": "Канал",
+            "scope": "channel",
         }
     return {
         "title": f"{k}: {val[:60]}",

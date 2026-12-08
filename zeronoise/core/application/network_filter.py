@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import json
 import re
+import time
 from typing import TYPE_CHECKING, Any, Mapping
 
 from zeronoise.core.domain.models import normalize_domain
@@ -14,9 +15,10 @@ from zeronoise.core.domain.network import (
     PageBridgeTokenSigner,
     extract_ssr_blocks,
     is_spa_hydrated_html,
-    remove_html_spans,
+    replace_html_spans_with_blackout,
     strip_blocked_embeds,
 )
+from zeronoise.core.domain.scoring import domain_matches, url_pattern_matches
 from zeronoise.core.ports import CoreBridgePort, NetworkFlowPort
 
 if TYPE_CHECKING:
@@ -93,10 +95,46 @@ class NetworkFilterService:
             "embeds_stripped": 0,
             "html_blocks_removed": 0,
             "html_injected": 0,
+            "local_domain_checks": 0,
         }
+        self._block_log_ts: dict[str, float] = {}
 
     def stats(self) -> dict[str, int]:
         return dict(self._stats)
+
+    @staticmethod
+    def _check_domain_in_summary(host: str, summary: Mapping[str, Any]) -> tuple[str, str] | None:
+        """Evaluates domain precedence in-memory (0 loopback HTTP calls) when summary carries domain lists."""
+        if "hard_block_domains" not in summary or "allowed_domains" not in summary:
+            return None
+        domain = normalize_domain(host)
+        if not domain:
+            return ("UNKNOWN", "")
+        for allowed in summary.get("allowed_domains") or ():
+            if domain_matches(domain, str(allowed)):
+                return ("ALLOW", "белый список")
+        for hard in summary.get("hard_block_domains") or ():
+            if domain_matches(domain, str(hard)):
+                return ("BLOCK", "рекламная/трекерная сеть")
+        for blocked in summary.get("blocked_domains") or ():
+            if domain_matches(domain, str(blocked)):
+                return ("BLOCK", "шумовой/новостной домен")
+        return ("UNKNOWN", "")
+
+    @staticmethod
+    def _is_excluded(flow_url: str, flow_host: str, summary: Mapping[str, Any]) -> bool:
+        """Returns True if host or URL matches any user exclusion (short-circuits blocking, SSR, and JS injection)."""
+        domain = normalize_domain(flow_host)
+        if domain:
+            for allowed in summary.get("allowed_domains") or ():
+                if domain_matches(domain, str(allowed)):
+                    return True
+        raw_url = (flow_url or "").strip()
+        if raw_url:
+            for pat in summary.get("allowed_url_patterns") or ():
+                if url_pattern_matches(raw_url, str(pat)):
+                    return True
+        return False
 
     @staticmethod
     def _respond_blocked(flow: NetworkFlowPort) -> None:
@@ -134,13 +172,41 @@ class NetworkFilterService:
         if str(summary.get("mode", "focus")).lower() == "paused":
             return
 
-        res = await self.core_client.check_domain(flow.host, source="mitm")
-        if str(res.get("verdict", "ALLOW")).upper() == "BLOCK":
-            self._stats["domains_blocked"] += 1
-            self._respond_blocked(flow)
+        if self._is_excluded(flow.url or flow.path or "", flow.host, summary):
             return
 
-        if str(res.get("category", "")) != "белый список":
+        if self._is_excluded(flow.url or flow.path or "", flow.host, summary):
+            return
+
+        local_res = self._check_domain_in_summary(flow.host, summary)
+        if local_res is not None:
+            self._stats["local_domain_checks"] += 1
+            verdict, category = local_res
+            if verdict == "BLOCK":
+                self._stats["domains_blocked"] += 1
+                self._respond_blocked(flow)
+                # Throttled audit log to core (at most once per 10s per blocked host)
+                dom_key = normalize_domain(flow.host) or flow.host
+                now = time.monotonic()
+                if now - self._block_log_ts.get(dom_key, 0.0) >= 10.0:
+                    self._block_log_ts[dom_key] = now
+                    if len(self._block_log_ts) > 512:
+                        self._block_log_ts.clear()
+                    try:
+                        await self.core_client.check_domain(flow.host, source="mitm")
+                    except Exception:
+                        pass
+                return
+        else:
+            res = await self.core_client.check_domain(flow.host, source="mitm")
+            verdict = str(res.get("verdict", "ALLOW")).upper()
+            category = str(res.get("category", ""))
+            if verdict == "BLOCK":
+                self._stats["domains_blocked"] += 1
+                self._respond_blocked(flow)
+                return
+
+        if category != "белый список":
             low_url = (flow.url or flow.path or "").lower()
             if low_url:
                 for pat in summary.get("blocked_url_patterns") or []:
@@ -219,9 +285,10 @@ class NetworkFilterService:
                     }
                 )
 
+            fast_only_flag = bool(payload.get("fast_only", False))
             res = await self.core_client.classify(
                 normalized_items,
-                fast_only=False,
+                fast_only=fast_only_flag,
                 timeout_sec=self.config.async_bridge_timeout_ms / 1000.0,
             )
             if res.get("error"):
@@ -299,19 +366,22 @@ class NetworkFilterService:
         if self.config.strip_alt_svc:
             flow.delete_response_header("alt-svc")
 
-        summary = await self.core_client.get_policy_summary()
-        if str(summary.get("mode", "focus")).lower() == "paused":
+        resp_h = _lower_headers(flow.response_headers)
+        content_type = resp_h.get("content-type", "")
+        if flow.response_status != 200 or not any(
+            mime in content_type.lower() for mime in ("text/html", "application/xhtml+xml")
+        ):
             return
 
         body = flow.response_body
         if body is None or len(body) > self.config.max_inspect_body_bytes:
             return
 
-        resp_h = _lower_headers(flow.response_headers)
-        content_type = resp_h.get("content-type", "")
-        if flow.response_status != 200 or not any(
-            mime in content_type.lower() for mime in ("text/html", "application/xhtml+xml")
-        ):
+        summary = await self.core_client.get_policy_summary()
+        if str(summary.get("mode", "focus")).lower() == "paused":
+            return
+
+        if self._is_excluded(flow.url or flow.path or "", flow.host, summary):
             return
 
         charset = _detect_charset(content_type)
@@ -325,7 +395,9 @@ class NetworkFilterService:
 
         if self.config.filter_html_on_the_fly:
             if self.config.strip_blocked_embeds:
-                blocked_domains = summary.get("blocked_domains") or []
+                blocked_domains = list(summary.get("hard_block_domains") or []) + list(
+                    summary.get("blocked_domains") or []
+                )
                 html_text, embeds_removed = strip_blocked_embeds(
                     html_text,
                     blocked_domains=blocked_domains,
@@ -355,21 +427,23 @@ class NetworkFilterService:
                     timeout_sec=self.config.sync_filter_timeout_ms / 1000.0,
                 )
                 by_id = {b.id: b for b in blocks}
-                blocked_spans: list[tuple[int, int]] = []
+                blocked_replacements: list[tuple[int, int, str, str]] = []
                 for item in res.get("results", []):
                     if not isinstance(item, dict):
                         continue
                     if item.get("verdict") == "BLOCK" and not item.get("deferred", False):
                         block = by_id.get(str(item.get("id", "")))
                         if block is not None:
-                            blocked_spans.append((block.start, block.end))
+                            blocked_replacements.append(
+                                (block.start, block.end, block.tag, str(item.get("category") or ""))
+                            )
                             if block.url:
                                 preblocked_urls.append(block.url)
 
                 is_spa_host = (normalize_domain(flow.host) or "") in _SPA_DYNAMIC_HOSTS
-                if blocked_spans and not is_spa_host and not is_spa_hydrated_html(html_text):
-                    html_text = remove_html_spans(html_text, blocked_spans)
-                    self._stats["html_blocks_removed"] += len(blocked_spans)
+                if blocked_replacements and not is_spa_host and not is_spa_hydrated_html(html_text):
+                    html_text = replace_html_spans_with_blackout(html_text, blocked_replacements)
+                    self._stats["html_blocks_removed"] += len(blocked_replacements)
                     changed = True
 
         req_h = _lower_headers(flow.request_headers)

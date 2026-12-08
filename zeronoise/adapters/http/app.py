@@ -79,9 +79,28 @@ def build_fastapi_app(container: Any) -> FastAPI:
     async def lifespan(_app: FastAPI):
         container.event_loop = asyncio.get_running_loop()
         container.log_hub.emit("INFO", "system", f"Ядро ZeroNoise v{__version__} запущено")
+
+        async def _timer_loop() -> None:
+            while True:
+                await asyncio.sleep(0.5)
+                tsvc = getattr(container, "timer_service", None)
+                if tsvc is not None:
+                    try:
+                        await asyncio.to_thread(tsvc.tick)
+                    except Exception:
+                        pass
+
+        timer_task = asyncio.create_task(_timer_loop())
         try:
             yield
         finally:
+            timer_task.cancel()
+            try:
+                await timer_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
             try:
                 await container.model_router.aclose()
             except Exception:

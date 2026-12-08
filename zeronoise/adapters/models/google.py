@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -39,8 +40,8 @@ def _build_google_gen_config(req: LLMRequest, model: str) -> dict[str, Any]:
         if req.response_schema:
             cfg["responseSchema"] = req.response_schema
 
-    # Gemini 3+ uses thinkingConfig.thinkingLevel and rejects temperature/topP/topK
-    if model.startswith("gemini-3"):
+    # Gemini 3+ and -latest aliases use thinkingConfig.thinkingLevel and reject temperature/topP/topK
+    if model.startswith("gemini-3") or model.endswith("-latest"):
         lvl = (req.thinking_level or "MINIMAL").strip().upper()
         cfg["thinkingConfig"] = {"thinkingLevel": lvl}
     else:
@@ -55,6 +56,145 @@ class GeminiLLMModel(BaseLLMModel):
 
     provider_id = "google"
     requires_api_key = True
+
+    _DISALLOWED_FALLBACK_TOKENS = (
+        "embedding",
+        "embed",
+        "tts",
+        "audio",
+        "image",
+        "imagen",
+        "veo",
+        "live",
+        "aqa",
+        "robotics",
+        "computer-use",
+        "bisect",
+        "transcribe",
+        "lyria",
+        "research",
+    )
+    _STATIC_FALLBACK_MODELS = (
+        "gemini-3.5-flash-lite",
+        "gemini-flash-lite-latest",
+        "gemini-3.5-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-flash-latest",
+    )
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._model_alias_cache: dict[str, str] = {}
+        self._listed_models_cache: tuple[float, list[str]] = (0.0, [])
+
+    @staticmethod
+    def _extract_recommended_model(error_text: str, *, failed_model: str) -> str | None:
+        failed_low = (failed_model or "").strip().lower()
+        for match in re.findall(r"models/([a-zA-Z0-9._-]+)", error_text or ""):
+            cand = match.strip()
+            if cand and cand.lower() != failed_low and cand.lower().startswith("gemini-"):
+                return cand
+        return None
+
+    @classmethod
+    def _rank_fallback_model(cls, name: str) -> tuple[int, float, str] | None:
+        low = (name or "").strip().lower()
+        if not low.startswith("gemini-"):
+            return None
+        if any(tok in low for tok in cls._DISALLOWED_FALLBACK_TOKENS):
+            return None
+        ver_match = re.match(r"gemini-(\d+(?:\.\d+)?)", low)
+        ver = float(ver_match.group(1)) if ver_match else 0.0
+        if low == "gemini-3.5-flash-lite":
+            return (0, -ver, low)
+        if low == "gemini-flash-lite-latest":
+            return (1, -ver, low)
+        if low.startswith("gemini-3") and "flash-lite" in low and "preview" not in low:
+            return (2, -ver, low)
+        if low == "gemini-3.5-flash":
+            return (3, -ver, low)
+        if low.startswith("gemini-3") and "flash-lite" in low:
+            return (4, -ver, low)
+        if low == "gemini-flash-latest":
+            return (5, -ver, low)
+        if low.startswith("gemini-3") and "flash" in low and "preview" not in low:
+            return (6, -ver, low)
+        if low.startswith("gemini-3") and "flash" in low:
+            return (7, -ver, low)
+        if "flash-lite" in low:
+            return (8, -ver, low)
+        if "flash" in low:
+            return (9, -ver, low)
+        return (15, -ver, low)
+
+    async def _discover_fallback_candidates(
+        self,
+        api_key: str,
+        *,
+        failed_model: str,
+        error_text: str = "",
+    ) -> list[str]:
+        failed_low = failed_model.strip().lower()
+        ordered: list[str] = []
+        seen: set[str] = {failed_low}
+
+        def _push(cand: str | None) -> None:
+            if not cand:
+                return
+            c = cand.strip()
+            low = c.lower()
+            if not c or low in seen:
+                return
+            seen.add(low)
+            ordered.append(c)
+
+        # 1. Server-explicit replacement right inside the 404 body (0 extra network calls!)
+        rec = self._extract_recommended_model(error_text, failed_model=failed_model)
+        _push(rec)
+
+        # 2. Live /v1beta/models discovery (skipped when server already gave explicit model, used if needed)
+        names: list[str] = []
+        if not ordered:
+            now = time.monotonic()
+            cached_ts, cached_names = self._listed_models_cache
+            if cached_names and (now - cached_ts) < 600.0:
+                names = list(cached_names)
+            else:
+                url = f"{GEMINI_API_BASE}/models?pageSize=100"
+                try:
+                    resp = await self._get_raw(url, {"x-goog-api-key": api_key}, timeout=6.0)
+                    if resp.status_code == 200 and resp.content:
+                        payload = resp.json()
+                        raw_models = payload.get("models") if isinstance(payload, dict) else []
+                        for m in raw_models or []:
+                            if not isinstance(m, dict) or not m.get("name"):
+                                continue
+                            methods = m.get("supportedGenerationMethods")
+                            if isinstance(methods, list) and "generateContent" not in methods:
+                                continue
+                            nm = str(m["name"]).removeprefix("models/").strip()
+                            if nm:
+                                names.append(nm)
+                        if names:
+                            self._listed_models_cache = (now, list(names))
+                except Exception:
+                    names = []
+
+            ranked: list[tuple[int, float, str, str]] = []
+            for nm in names:
+                if nm.lower() in seen:
+                    continue
+                r = self._rank_fallback_model(nm)
+                if r is not None:
+                    ranked.append((r[0], r[1], r[2], nm))
+            ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+            for _, _, _, nm in ranked[:3]:
+                _push(nm)
+
+        # 3. Built-in modern static fallback chain (survives /models timeouts cleanly)
+        for static_m in self._STATIC_FALLBACK_MODELS:
+            _push(static_m)
+        return ordered[:4]
 
     async def verify_key(self, api_key: str, *, profile: EngineProfile) -> dict[str, Any]:
         raw = (api_key or "").strip()
@@ -135,7 +275,8 @@ class GeminiLLMModel(BaseLLMModel):
         if not api_key:
             raise ProviderError("Google API key is not configured", transient=False)
 
-        model = (req.model or "gemini-2.5-flash-lite").strip()
+        requested_model = (req.model or "gemini-3.5-flash-lite").strip()
+        model = self._model_alias_cache.get(requested_model, requested_model)
         vision_crops = sum(len(m.images) for m in req.messages)
         allowed, reason = self._check_budget(model, vision_crops=vision_crops)
         if not allowed:
@@ -154,17 +295,49 @@ class GeminiLLMModel(BaseLLMModel):
             if parts:
                 contents.append({"role": "model" if msg.role == "assistant" else "user", "parts": parts})
 
-        body: dict[str, Any] = {
-            "contents": contents,
-            "generationConfig": _build_google_gen_config(req, model),
-        }
-        if req.system_instruction:
-            body["systemInstruction"] = {"parts": [{"text": req.system_instruction}]}
+        def _make_body(target_model: str) -> dict[str, Any]:
+            b: dict[str, Any] = {
+                "contents": contents,
+                "generationConfig": _build_google_gen_config(req, target_model),
+            }
+            if req.system_instruction:
+                b["systemInstruction"] = {"parts": [{"text": req.system_instruction}]}
+            return b
 
         url = f"{GEMINI_API_BASE}/models/{model}:generateContent"
         t0 = time.perf_counter()
         try:
-            data = await self._post_json(url, _google_headers(api_key), body)
+            data = await self._post_json(url, _google_headers(api_key), _make_body(model))
+        except ProviderError as exc:
+            recovered = False
+            last_err: Exception = exc
+            if exc.status_code == 404:
+                candidates = await self._discover_fallback_candidates(
+                    api_key,
+                    failed_model=model,
+                    error_text=str(exc),
+                )
+                for candidate in candidates:
+                    retry_url = f"{GEMINI_API_BASE}/models/{candidate}:generateContent"
+                    try:
+                        data = await self._post_json(retry_url, _google_headers(api_key), _make_body(candidate))
+                        self._model_alias_cache[requested_model] = candidate
+                        self._model_alias_cache[model] = candidate
+                        model = candidate
+                        recovered = True
+                        break
+                    except ProviderError as retry_exc:
+                        last_err = retry_exc
+                        if retry_exc.status_code == 404:
+                            continue
+                        self.telemetry.record_error(f"Generate error: {retry_exc}")
+                        raise
+                    except Exception as retry_exc:
+                        self.telemetry.record_error(f"Generate error: {retry_exc}")
+                        raise
+            if not recovered:
+                self.telemetry.record_error(f"Generate error: {last_err}")
+                raise last_err
         except Exception as exc:
             self.telemetry.record_error(f"Generate error: {exc}")
             raise

@@ -209,14 +209,17 @@ class SemanticMemoryStage(BaseDecisionStage):
             return []
         if not ctx.model_router.is_configured("embedding"):
             return pending
-        if ctx.budget_guard is not None and ctx.budget_guard.is_local_only():
-            return pending
 
-        live_embed_enabled = bool(ctx.budget.cloud_embeddings_on_live_path) if ctx.budget is not None else False
-        if not ctx.force_cloud and not live_embed_enabled:
-            return pending
+        is_local_emb = ctx.model_router.embedding_is_local()
+        if not is_local_emb:
+            if ctx.budget_guard is not None and ctx.budget_guard.is_local_only():
+                return pending
+            live_embed_enabled = bool(ctx.budget.cloud_embeddings_on_live_path) if ctx.budget is not None else False
+            if not live_embed_enabled:
+                return pending
 
-        self.semantic.ensure_dim(ctx.profile.embed_dim)
+        eff_dim = ctx.model_router.effective_embed_dim(ctx.profile.embed_dim)
+        self.semantic.ensure_dim(eff_dim)
 
         text_obs: list[Observation] = []
         remaining: list[Observation] = []
@@ -235,14 +238,16 @@ class SemanticMemoryStage(BaseDecisionStage):
             model_router=ctx.model_router,
         )
 
+        # Embed pure content text ONLY (never prepend app_or_domain like "Telegram.exe | " —
+        # repeating app prefixes dominate mean-pooled 3-layer BERT vectors and cause cross-item false similarity!).
         inputs = [
-            f"{obs.app_or_domain} | {obs.title} | {obs.snippet}".strip(" |")
+            f"{obs.title} {obs.snippet}".strip()
             for obs in text_obs
         ]
         emb_resp = await ctx.model_router.embed_batch(
             inputs,
             model=ctx.profile.embed_model,
-            dim=ctx.profile.embed_dim,
+            dim=eff_dim,
             task_type="CLASSIFICATION",
         )
         if emb_resp is None or len(emb_resp.vectors) != len(text_obs):
@@ -423,7 +428,7 @@ class LLMClassifierStage(BaseDecisionStage):
                 text_for_mem = f"{obs.title or ctx.ocr_texts.get(obs.id, '')} {obs.snippet}".strip()
                 if (
                     vec is not None
-                    and text_for_mem
+                    and len(text_for_mem) >= 12
                     and j.confidence >= distill_min_conf
                     and (j.noise_score >= 0.82 or j.noise_score <= 0.18)
                 ):

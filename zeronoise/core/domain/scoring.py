@@ -7,7 +7,8 @@ from functools import lru_cache
 import math
 import re
 import struct
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterable
+import unicodedata
 
 from zeronoise.core.domain.models import normalize_domain
 
@@ -55,19 +56,61 @@ def domain_matches(domain: str, pattern: str) -> bool:
     return domain == pat or domain.endswith("." + pat)
 
 
+def _strip_scheme_www(raw_url: str) -> str:
+    s = (raw_url or "").strip().lower()
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    if s.startswith("www."):
+        s = s[4:]
+    if len(s) > 1 and s.endswith("/"):
+        s = s[:-1]
+    return s
+
+
+def normalize_url_pattern(pattern: str) -> str:
+    raw = (pattern or "").strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("/"):
+        return raw
+    return _strip_scheme_www(raw)
+
+
+def url_pattern_matches(url: str, pattern: str) -> bool:
+    """Matches full links, host+path prefixes, or path fragments (e.g. '/watch?v=...', 'youtube.com/@chan')."""
+    raw_url = (url or "").strip()
+    raw_pat = (pattern or "").strip().lower()
+    if not raw_url or not raw_pat:
+        return False
+    if raw_pat.startswith("/"):
+        return raw_pat in raw_url.lower()
+    norm_pat = normalize_url_pattern(raw_pat)
+    norm_url = _strip_scheme_www(raw_url)
+    if not norm_pat or not norm_url:
+        return False
+    return norm_pat in norm_url
+
+
+def is_app_allowed(app_or_process: str, allowed_apps: Iterable[str]) -> bool:
+    """Returns True if app_or_process matches any excluded application."""
+    if not app_or_process:
+        return False
+    return any(app_matches(app_or_process, app) for app in allowed_apps)
+
+
 def check_domain(domain_or_url: str, policy: PolicyConfig) -> FastVerdict:
-    """Checks domain precedence: hard_block_domains -> allowed_domains -> blocked_domains."""
+    """Checks domain precedence: allowed_domains (short-circuit) -> hard_block_domains -> blocked_domains."""
     domain = normalize_domain(domain_or_url)
     if not domain:
         return FastVerdict("UNKNOWN", "", "")
 
-    for hard in policy.domains.hard_block_domains:
-        if domain_matches(domain, hard):
-            return FastVerdict("BLOCK", "рекламная/трекерная сеть", f"Домен трекера/рекламы: {hard}")
-
     for allowed in policy.domains.allowed_domains:
         if domain_matches(domain, allowed):
             return FastVerdict("ALLOW", "белый список", f"Разрешённый домен: {allowed}")
+
+    for hard in policy.domains.hard_block_domains:
+        if domain_matches(domain, hard):
+            return FastVerdict("BLOCK", "рекламная/трекерная сеть", f"Домен трекера/рекламы: {hard}")
 
     for blocked in policy.domains.blocked_domains:
         if domain_matches(domain, blocked):
@@ -76,19 +119,161 @@ def check_domain(domain_or_url: str, policy: PolicyConfig) -> FastVerdict:
     return FastVerdict("UNKNOWN", "", "")
 
 
+_INVISIBLE_CHARS_RE = re.compile(r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+")
+_CYRILLIC_RE = re.compile(r"[а-яё]", re.IGNORECASE)
+_WORD_TOKEN_RE = re.compile(r"[a-zа-яё0-9_]+", re.IGNORECASE)
+_LATIN_TO_CYRILLIC = str.maketrans(
+    {
+        "a": "а",
+        "b": "в",
+        "c": "с",
+        "e": "е",
+        "h": "н",
+        "k": "к",
+        "m": "м",
+        "o": "о",
+        "p": "р",
+        "t": "т",
+        "x": "х",
+        "y": "у",
+    }
+)
+
+
+def _deobfuscate_word(match: re.Match[str]) -> str:
+    tok = match.group(0)
+    # Only map Latin lookalikes to Cyrillic inside mixed Cyrillic tokens (preserves pure English words)
+    if _CYRILLIC_RE.search(tok):
+        return tok.translate(_LATIN_TO_CYRILLIC)
+    return tok
+
+
+def normalize_trigger_text(text: str) -> str:
+    """Normalizes NFKC, invisible zero-width chars, ё->е, and Latin-in-Cyrillic homoglyphs."""
+    if not text:
+        return ""
+    norm = unicodedata.normalize("NFKC", text)
+    norm = _INVISIBLE_CHARS_RE.sub("", norm)
+    norm = norm.lower().replace("ё", "е")
+    return _WORD_TOKEN_RE.sub(_deobfuscate_word, norm)
+
+
 @lru_cache(maxsize=512)
-def _compile_keyword_pattern(keyword: str) -> re.Pattern[str]:
-    escaped = re.escape(keyword)
-    prefix = r"(?<!\w)" if keyword[0].isalnum() or keyword[0] == "_" else ""
-    suffix = r"(?!\w)" if keyword[-1].isalnum() or keyword[-1] == "_" else ""
-    return re.compile(f"{prefix}{escaped}{suffix}", re.IGNORECASE | re.UNICODE)
+def _compile_single_term(term: str) -> re.Pattern[str]:
+    norm = normalize_trigger_text(term).strip()
+    parts = [re.escape(p) for p in norm.split("*")]
+    body = r"\w*".join(parts)
+    starts_wild = norm.startswith("*")
+    ends_wild = norm.endswith("*")
+    first_ch = norm.lstrip("*")[:1]
+    last_ch = norm.rstrip("*")[-1:]
+    prefix = "" if starts_wild else (r"(?<!\w)" if first_ch and (first_ch.isalnum() or first_ch == "_") else "")
+    suffix = "" if ends_wild else (r"(?!\w)" if last_ch and (last_ch.isalnum() or last_ch == "_") else "")
+    return re.compile(f"{prefix}{body}{suffix}", re.IGNORECASE | re.UNICODE)
+
+
+@lru_cache(maxsize=512)
+def _compile_keyword_rule(keyword: str) -> tuple[tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...]]:
+    """Parses smart L0 trigger syntax: wildcards (*), compound AND (+), and context exclusions ( -term)."""
+    raw = (keyword or "").strip()
+    if not raw:
+        return (), ()
+
+    # Split off trailing whitespace-prefixed exclusion tokens: "ставк* -цб -ипотек*"
+    neg_terms: list[str] = []
+    pos_tokens: list[str] = []
+    for piece in re.split(r"\s+", raw):
+        if len(piece) >= 2 and piece.startswith("-") and not piece.startswith("--") and pos_tokens:
+            neg_terms.append(piece[1:])
+        else:
+            pos_tokens.append(piece)
+
+    pos_str = " ".join(pos_tokens).strip()
+    pos_groups = [g.strip() for g in pos_str.split("+") if g.strip()]
+    pos_patterns = tuple(_compile_single_term(g) for g in pos_groups if g)
+    neg_patterns = tuple(_compile_single_term(n) for n in neg_terms if n)
+    return pos_patterns, neg_patterns
 
 
 def keyword_matches(keyword: str, text: str) -> bool:
     kw = (keyword or "").strip()
     if not kw or not text:
         return False
-    return _compile_keyword_pattern(kw).search(text) is not None
+    pos_patterns, neg_patterns = _compile_keyword_rule(kw)
+    if not pos_patterns:
+        return False
+    norm_text = normalize_trigger_text(text)
+    if not all(p.search(norm_text) is not None for p in pos_patterns):
+        return False
+    if neg_patterns and any(p.search(norm_text) is not None for p in neg_patterns):
+        return False
+    return True
+
+
+def _normalize_app_name(name: str) -> str:
+    raw = (name or "").strip().lower()
+    if raw.endswith(".exe"):
+        raw = raw[:-4]
+    return raw
+
+
+def app_matches(app_or_process: str, rule_app: str) -> bool:
+    """Case-insensitive process match supporting both 'Discord.exe' and 'discord'."""
+    target = _normalize_app_name(app_or_process)
+    pat = _normalize_app_name(rule_app)
+    if not target or not pat:
+        return False
+    return target == pat
+
+
+@lru_cache(maxsize=256)
+def _compile_title_regex(pattern: str) -> re.Pattern[str] | None:
+    clean = (pattern or "").strip()
+    if not clean:
+        return None
+    try:
+        return re.compile(clean, re.IGNORECASE | re.UNICODE)
+    except re.error:
+        return re.compile(re.escape(clean), re.IGNORECASE | re.UNICODE)
+
+
+def title_regex_matches(pattern: str, text: str) -> bool:
+    if not pattern or not text:
+        return False
+    rx = _compile_title_regex(pattern)
+    if rx is None:
+        return False
+    return rx.search(text) is not None
+
+
+def match_window_policy(
+    *,
+    process_name: str,
+    title: str,
+    blocked_apps: list[str] | tuple[str, ...] = (),
+    blocked_title_regexes: list[str] | tuple[str, ...] = (),
+    blocked_channels: list[str] | tuple[str, ...] = (),
+    allowed_apps: list[str] | tuple[str, ...] = (),
+) -> tuple[str, str] | None:
+    """Deterministic L0 check for a foreground Windows window (returns (kind, matched_rule) or None)."""
+    proc = (process_name or "").strip()
+    ttl = (title or "").strip()
+    # Never self-block ZeroNoise's own shell window
+    if "zeronoise deck" in ttl.lower():
+        return None
+    if is_app_allowed(proc, allowed_apps):
+        return None
+    for app in blocked_apps:
+        if app_matches(proc, app):
+            return ("blocked_app", app.strip())
+    if ttl:
+        for pat in blocked_title_regexes:
+            if title_regex_matches(pat, ttl):
+                return ("blocked_title_regex", pat.strip())
+        for ch in blocked_channels:
+            if keyword_matches(ch, ttl):
+                return ("blocked_channel", ch.strip())
+    return None
 
 
 def check_item(
@@ -99,9 +284,25 @@ def check_item(
     snippet: str,
     policy: PolicyConfig,
 ) -> FastVerdict | None:
-    """Runs Tier 0 deterministic rules: domain precedence -> URL patterns -> word-boundary keywords."""
+    """Runs Tier 0 deterministic rules: exclusions (apps -> URLs -> domains) -> blocked_apps -> domains -> URLs -> title/channels/keywords."""
+    if app_or_domain and is_app_allowed(app_or_domain, policy.domains.allowed_apps):
+        return FastVerdict("ALLOW", "исключение (приложение)", f"Исключённое приложение: {app_or_domain.strip()}")
+
+    if url:
+        for pat in policy.domains.allowed_url_patterns:
+            if url_pattern_matches(url, pat):
+                return FastVerdict("ALLOW", "исключение (URL)", f"Исключённая ссылка: {pat.strip()}")
+
     dom_check = check_domain(url or app_or_domain, policy)
-    if dom_check.verdict in {"BLOCK", "ALLOW"}:
+    if dom_check.verdict == "ALLOW":
+        return dom_check
+
+    if app_or_domain:
+        for app in policy.domains.blocked_apps:
+            if app_matches(app_or_domain, app):
+                return FastVerdict("BLOCK", "заблокированное приложение", f"Приложение: {app.strip()}")
+
+    if dom_check.verdict == "BLOCK":
         return dom_check
 
     low_url = (url or "").lower()
@@ -111,7 +312,19 @@ def check_item(
             if cleaned and cleaned in low_url:
                 return FastVerdict("BLOCK", "короткие ленты / URL-паттерн", f"URL-паттерн: {pat.strip()}")
 
+    title_text = (title or "").strip()
+    if title_text:
+        for pat in policy.domains.blocked_title_regexes:
+            if title_regex_matches(pat, title_text):
+                return FastVerdict("BLOCK", "заголовок окна/страницы", f"Regex заголовка: «{pat.strip()}»")
+
     haystack = f"{title or ''} {snippet or ''}".strip()
+    channel_haystack = f"{haystack} {url or ''}".strip()
+    if channel_haystack:
+        for ch in policy.domains.blocked_channels:
+            if keyword_matches(ch, channel_haystack):
+                return FastVerdict("BLOCK", "заблокированный канал/автор", f"Канал/автор: «{ch.strip()}»")
+
     if haystack:
         for kw in policy.domains.blocked_keywords:
             if keyword_matches(kw, haystack):
@@ -189,6 +402,10 @@ def score_vector_against_records(
             best_cache_rec = rec
 
         if sim >= 0.55:
+            # Distilled ALLOW examples may only short-circuit near-exact cache hits (>= semantic_cache),
+            # never broad semantic neighborhoods (prevents one benign message/button from blinding the filter).
+            if rec.origin == "ai_distill" and rec.label == "ALLOW":
+                continue
             eff_w = rec.weight * _decay_factor(rec.origin, now - rec.ts)
             if rec.label == "BLOCK":
                 block_candidates.append((sim, eff_w))

@@ -32,6 +32,7 @@ if TYPE_CHECKING:
         NetworkConfig,
         PolicyConfig,
         RuntimeConfig,
+        TimerConfig,
         WindowsConfig,
     )
 
@@ -153,6 +154,9 @@ class LLMModelPort(BaseModelPort, Protocol):
 
 
 class EmbeddingModelPort(BaseModelPort, Protocol):
+    is_local: bool
+    default_dim: int
+
     async def embed_batch(
         self,
         texts: list[str],
@@ -192,6 +196,10 @@ class ModelRouterPort(Protocol):
     def get_decision(self, provider: str | None = None) -> DecisionModelPort: ...
 
     def ocr_is_local(self, provider: str | None = None) -> bool: ...
+
+    def embedding_is_local(self, provider: str | None = None) -> bool: ...
+
+    def effective_embed_dim(self, fallback_dim: int, provider: str | None = None) -> int: ...
 
     def is_configured(self, kind: ModelKind = "llm", provider: str | None = None) -> bool: ...
 
@@ -326,9 +334,13 @@ class VectorStorePort(Protocol):
 
     def list_by_dim(self, dim: int) -> list[dict[str, Any]]: ...
 
+    def list_user_entries_other_dim(self, dim: int, *, limit: int = 500) -> list[dict[str, Any]]: ...
+
     def delete(self, vector_id: int) -> bool: ...
 
     def delete_by_origin(self, origin: str) -> int: ...
+
+    def delete_other_dims(self, keep_dim: int) -> int: ...
 
     def recent_user_feedback(self, limit: int = 12) -> list[dict[str, Any]]: ...
 
@@ -485,6 +497,10 @@ class ConfigControlPort(Protocol):
     def get_budget(self) -> BudgetConfig: ...
 
     def update_budget(self, patch: dict[str, Any]) -> BudgetConfig: ...
+
+    def get_timer(self) -> TimerConfig: ...
+
+    def update_timer(self, patch: dict[str, Any]) -> TimerConfig: ...
 
 
 class DataHubPort(Protocol):

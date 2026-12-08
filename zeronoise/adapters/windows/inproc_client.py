@@ -15,6 +15,9 @@ from zeronoise.adapters.http.schemas import (
     ClassifyRequestDTO,
     DecisionDTO,
     InspectionSampleCreateDTO,
+    PolicyPatchDTO,
+    TimerActionDTO,
+    TimerConfigPatchDTO,
     WorkerRegisterDTO,
 )
 from zeronoise.core.domain.models import ActiveWindowContext, BBox, HubEvent
@@ -102,6 +105,8 @@ class InProcessCoreClient:
             return dict(self.container.build_state_snapshot())
         if path == "/api/agent/config":
             return self.container.config_manager.get_agent().to_dict()
+        if path == "/api/timer":
+            return self.container.timer_service.snapshot().to_dict()
         raise ValueError(f"Unsupported in-process GET path: {path}")
 
     def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -183,6 +188,17 @@ class InProcessCoreClient:
             )
             return {"sample": sample.to_dict(include_crop=True)}
 
+        if path == "/api/inspector/session/start":
+            self.container.data_hub.publish(
+                HubEvent(
+                    type="inspector.start",
+                    topic="shell",
+                    source="inproc",
+                    payload={"active": True},
+                )
+            )
+            return {"started": True}
+
         if path == "/api/inspector/session/stop":
             self.container.data_hub.publish(
                 HubEvent(
@@ -193,6 +209,31 @@ class InProcessCoreClient:
                 )
             )
             return {"stopped": True}
+
+        if path == "/api/network/start":
+            return self.container.network_controller.start(auto_install_ca=True, allow_fallback=True)
+
+        if path == "/api/network/stop":
+            return self.container.network_controller.stop()
+
+        if path == "/api/timer/action":
+            req = TimerActionDTO(**payload)
+            tsvc = self.container.timer_service
+            act = req.action
+            if act == "start_focus":
+                return tsvc.start_focus(req.minutes).to_dict()
+            if act == "start_break":
+                return tsvc.start_break(req.minutes).to_dict()
+            if act == "pause":
+                return tsvc.pause().to_dict()
+            if act == "resume":
+                return tsvc.resume().to_dict()
+            if act == "toggle_pause":
+                cur = tsvc.snapshot()
+                return (tsvc.pause() if cur.running else (tsvc.resume() if cur.paused else tsvc.start_focus(req.minutes))).to_dict()
+            if act == "skip":
+                return tsvc.skip().to_dict()
+            return tsvc.stop().to_dict()
 
         raise ValueError(f"Unsupported in-process POST path: {path}")
 
@@ -206,6 +247,20 @@ class InProcessCoreClient:
                 HubEvent(type="agent.config_updated", topic="agent", source="inproc", payload=res)
             )
             return res
+        if path == "/api/timer/config":
+            req = TimerConfigPatchDTO(**payload)
+            patch = req.model_dump(exclude_unset=True)
+            return self.container.timer_service.configure(patch).to_dict()
+        if path == "/api/policy":
+            req = PolicyPatchDTO(**payload)
+            patch = req.model_dump(exclude_unset=True)
+            updated = self.container.policy_store.update_policy(patch)
+            self.container.semantic_service.ensure_dim(
+                self.container.model_router.effective_embed_dim(updated.active_profile().embed_dim)
+            )
+            self.container.network_controller.invalidate_policy_cache()
+            self.container.cache_repo.clear()
+            return updated.to_dict()
         raise ValueError(f"Unsupported in-process PUT path: {path}")
 
     def classify_fast(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:

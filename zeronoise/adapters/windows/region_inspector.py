@@ -6,6 +6,7 @@ import base64
 import ctypes
 from ctypes import wintypes
 import os
+import queue
 import threading
 import time
 from typing import Any
@@ -46,7 +47,7 @@ from zeronoise.adapters.windows.win32_common import (
     get_foreground_hwnd,
     get_virtual_screen_rect,
     is_key_down,
-    make_frosted_glass_mask_bgra,
+    move_window_noactivate,
     register_window_class,
     render_text_badge_bgra,
     set_exclude_from_capture,
@@ -107,37 +108,35 @@ def render_selection_box_bgra(
     thickness: int = 3,
     label: str = "",
 ) -> bytes:
-    """Renders a per-block lightweight transparent outline box with bright corner accents."""
+    """Renders a per-block lightweight transparent outline box in one fast byte-slice pass."""
     w = max(16, int(w))
     h = max(16, int(h))
-    buf = bytearray(
-        make_frosted_glass_mask_bgra(
-            w,
-            h,
-            fill_rgb=fill_rgb,
-            alpha=fill_alpha,
-            border_rgb=border_rgb,
-            label="",
-        )
-    )
     border_px = _premul_bgra(border_rgb[0], border_rgb[1], border_rgb[2], 255)
     fill_px = _premul_bgra(fill_rgb[0], fill_rgb[1], fill_rgb[2], fill_alpha)
-    _draw_rect_outline(buf, w, h, (0, 0, w, h), fill_px=fill_px, border_px_val=border_px, thickness=thickness)
+    t = max(1, min(int(thickness), w // 2, h // 2))
+    border_row = border_px * w
+    mid_row = (border_px * t) + (fill_px * max(0, w - 2 * t)) + (border_px * t)
+    top_h = min(t, h)
+    bot_h = min(t, max(0, h - top_h))
+    mid_h = max(0, h - top_h - bot_h)
+    buf = bytearray((border_row * top_h) + (mid_row * mid_h) + (border_row * bot_h))
 
     # Crisp corner L-brackets in white/gold contrast
     corner_len = min(14, max(4, min(w, h) // 4))
     accent_px = _premul_bgra(240, 249, 255, 255)
+    accent_span = accent_px * corner_len
     stride = w * 4
+    corner_bytes = corner_len * 4
     for y in range(min(3, h)):
         off_l = y * stride
-        buf[off_l : off_l + corner_len * 4] = accent_px * corner_len
+        buf[off_l : off_l + corner_bytes] = accent_span
         off_r = y * stride + (w - corner_len) * 4
-        buf[off_r : off_r + corner_len * 4] = accent_px * corner_len
+        buf[off_r : off_r + corner_bytes] = accent_span
     for y in range(max(0, h - 3), h):
         off_l = y * stride
-        buf[off_l : off_l + corner_len * 4] = accent_px * corner_len
+        buf[off_l : off_l + corner_bytes] = accent_span
         off_r = y * stride + (w - corner_len) * 4
-        buf[off_r : off_r + corner_len * 4] = accent_px * corner_len
+        buf[off_r : off_r + corner_bytes] = accent_span
 
     if label and w >= 90 and h >= 26:
         badge_w = min(w - 8, 280)
@@ -153,10 +152,11 @@ def render_selection_box_bgra(
             border_px=1,
             center=False,
         )
+        badge_stride = badge_w * 4
         for by in range(badge_h):
-            src_off = by * badge_w * 4
+            src_off = by * badge_stride
             dst_off = (by + 3) * stride + 3 * 4
-            buf[dst_off : dst_off + badge_w * 4] = badge[src_off : src_off + badge_w * 4]
+            buf[dst_off : dst_off + badge_stride] = badge[src_off : src_off + badge_stride]
 
     return bytes(buf)
 
@@ -196,6 +196,17 @@ class NativeRegionInspectorOverlay:
         self._probe_y = -99999
         self._last_probe_ts = 0.0
         self._probe_busy = False
+        self._probe_wake = threading.Event()
+        self._probe_req_xy: tuple[int, int] | None = None
+        self._hud_cache_key: tuple[int, str, bool] | None = None
+        self._hud_cache_bgra: bytes | None = None
+        self._hud_pos: tuple[int, int] | None = None
+        self._hover_paint_sig: tuple[int, int, str] | None = None
+        self._hover_pos: tuple[int, int] | None = None
+        self._hover_visible: bool = False
+        self._pick_paint_state: dict[int, tuple[tuple[str, int, int], tuple[int, int], bool]] = {}
+        self._hook_thread_id: int = 0
+        self._capture_queue: queue.Queue[tuple[int, int, int, int, bool] | None] = queue.Queue(maxsize=16)
 
         # Chain of UIA ancestor blocks at cursor for Alt+Wheel zoom in/out
         self._hover_target: Any = None
@@ -218,6 +229,16 @@ class NativeRegionInspectorOverlay:
 
     def stop(self) -> None:
         self._stop.set()
+        self._probe_wake.set()
+        try:
+            self._capture_queue.put_nowait(None)
+        except Exception:
+            pass
+        if USER32 is not None and self._hook_thread_id:
+            try:
+                USER32.PostThreadMessageW(wintypes.DWORD(self._hook_thread_id), WM_QUIT, 0, 0)
+            except Exception:
+                pass
 
     def _create_tool_hwnd(self, title: str) -> int:
         assert USER32 is not None
@@ -407,44 +428,63 @@ class NativeRegionInspectorOverlay:
             else:
                 hud_text = "Alt зажат — наведите курсор на окно или элемент (Тяни ЛКМ: своя рамка)"
 
-        # Paint top-center compact glass HUD
+        # Paint top-center compact glass HUD (cached by text/state to avoid re-rasterizing on idle frames)
         hud_w = min(max(320, self._vw - 40), 660)
         hud_h = 32
         hud_x = self._vx + (self._vw - hud_w) // 2
         hud_y = self._vy + 10
-        hud_bgra = render_text_badge_bgra(
-            hud_w,
-            hud_h,
-            hud_text,
-            bg_rgb=(10, 22, 44),
-            bg_alpha=225,
-            border_rgb=(56, 189, 248) if alt_held else (252, 211, 77),
-            font_px=13,
-            border_px=2,
-            center=True,
-        )
-        update_layered_window_bgra(self._hud_hwnd, hud_x, hud_y, hud_w, hud_h, hud_bgra)
-        USER32.ShowWindow(wintypes.HWND(self._hud_hwnd), SW_SHOWNOACTIVATE)
+        hud_key = (hud_w, hud_text, bool(alt_held))
+        hud_pos = (hud_x, hud_y)
+        if self._hud_cache_key != hud_key or self._hud_cache_bgra is None:
+            self._hud_cache_bgra = render_text_badge_bgra(
+                hud_w,
+                hud_h,
+                hud_text,
+                bg_rgb=(10, 22, 44),
+                bg_alpha=225,
+                border_rgb=(56, 189, 248) if alt_held else (252, 211, 77),
+                font_px=13,
+                border_px=2,
+                center=True,
+            )
+            self._hud_cache_key = hud_key
+            update_layered_window_bgra(self._hud_hwnd, hud_x, hud_y, hud_w, hud_h, self._hud_cache_bgra)
+            USER32.ShowWindow(wintypes.HWND(self._hud_hwnd), SW_SHOWNOACTIVATE)
+            self._hud_pos = hud_pos
+        elif self._hud_pos != hud_pos:
+            move_window_noactivate(self._hud_hwnd, hud_x, hud_y)
+            self._hud_pos = hud_pos
 
-        # Paint hover/drag outline HWND tightly around the active block
+        # Paint hover/drag outline HWND tightly around the active block (cached by size+label)
         if self._hover_hwnd:
             if hover_rect is not None:
                 hx, hy, hw, hh = hover_rect
-                box_bgra = render_selection_box_bgra(
-                    hw,
-                    hh,
-                    border_rgb=(56, 189, 248),
-                    fill_rgb=(14, 42, 78),
-                    fill_alpha=46,
-                    thickness=3,
-                    label=hover_label,
-                )
-                update_layered_window_bgra(self._hover_hwnd, hx, hy, hw, hh, box_bgra)
-                USER32.ShowWindow(wintypes.HWND(self._hover_hwnd), SW_SHOWNOACTIVATE)
-            else:
+                hover_sig = (hw, hh, hover_label)
+                hover_pos = (hx, hy)
+                if hover_sig != self._hover_paint_sig:
+                    box_bgra = render_selection_box_bgra(
+                        hw,
+                        hh,
+                        border_rgb=(56, 189, 248),
+                        fill_rgb=(14, 42, 78),
+                        fill_alpha=46,
+                        thickness=3,
+                        label=hover_label,
+                    )
+                    update_layered_window_bgra(self._hover_hwnd, hx, hy, hw, hh, box_bgra)
+                    USER32.ShowWindow(wintypes.HWND(self._hover_hwnd), SW_SHOWNOACTIVATE)
+                    self._hover_paint_sig = hover_sig
+                    self._hover_pos = hover_pos
+                    self._hover_visible = True
+                elif (not self._hover_visible) or (hover_pos != self._hover_pos):
+                    move_window_noactivate(self._hover_hwnd, hx, hy)
+                    self._hover_pos = hover_pos
+                    self._hover_visible = True
+            elif self._hover_visible:
                 USER32.ShowWindow(wintypes.HWND(self._hover_hwnd), SW_HIDE)
+                self._hover_visible = False
 
-        # Paint up to 12 picked golden frames belonging to foreground window
+        # Paint up to 12 picked golden frames belonging to foreground window (cached per slot — 0ms on unchanged picks)
         fg = get_foreground_hwnd()
         visible_picks = [
             p for p in picked_all[-12:]
@@ -457,11 +497,23 @@ class NativeRegionInspectorOverlay:
             self._pick_hwnds.append(h)
 
         for idx, hwnd in enumerate(self._pick_hwnds):
+            prev_state = self._pick_paint_state.get(idx)
             if idx >= len(visible_picks):
-                USER32.ShowWindow(wintypes.HWND(hwnd), SW_HIDE)
+                if prev_state is None or prev_state[2]:
+                    USER32.ShowWindow(wintypes.HWND(hwnd), SW_HIDE)
+                    self._pick_paint_state[idx] = (("", 0, 0), (0, 0), False)
                 continue
             item = visible_picks[idx]
             px, py, pw, ph = item["rect"]
+            p_label = f"#{idx + 1} {item.get('label', '')}".strip()
+            p_sig = (p_label, pw, ph)
+            p_pos = (px, py)
+            if prev_state is not None and prev_state[0] == p_sig:
+                if prev_state[2] and prev_state[1] == p_pos:
+                    continue
+                move_window_noactivate(hwnd, px, py)
+                self._pick_paint_state[idx] = (p_sig, p_pos, True)
+                continue
             p_bgra = render_selection_box_bgra(
                 pw,
                 ph,
@@ -469,10 +521,11 @@ class NativeRegionInspectorOverlay:
                 fill_rgb=(52, 40, 12),
                 fill_alpha=36,
                 thickness=2,
-                label=f"#{idx + 1} {item.get('label', '')}".strip(),
+                label=p_label,
             )
             update_layered_window_bgra(hwnd, px, py, pw, ph, p_bgra)
             USER32.ShowWindow(wintypes.HWND(hwnd), SW_SHOWNOACTIVATE)
+            self._pick_paint_state[idx] = (p_sig, p_pos, True)
 
         self._last_paint_ts = time.monotonic()
 
@@ -644,52 +697,62 @@ class NativeRegionInspectorOverlay:
             return USER32.DefWindowProcW(hwnd, msg, wp, lp)
 
         def _mouse_hook_proc(n_code, w_param, l_param):
-            # Must stay sub-millisecond: never call COM, UIA, or HTTP inside hook proc.
-            if n_code >= 0 and l_param:
-                info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                mx = int(info.pt.x)
-                my = int(info.pt.y)
-                msg_id = int(w_param)
-                if msg_id == WM_MOUSEMOVE:
-                    self._cursor_x = mx
-                    self._cursor_y = my
-                    if self._dragging:
+            # Must stay strictly sub-millisecond on its own dedicated hook thread: never call COM, UIA, GDI, or HTTP.
+            try:
+                if n_code >= 0 and l_param:
+                    info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                    mx = int(info.pt.x)
+                    my = int(info.pt.y)
+                    msg_id = int(w_param)
+                    if msg_id == WM_MOUSEMOVE:
+                        self._cursor_x = mx
+                        self._cursor_y = my
+                        if self._dragging:
+                            if abs(mx - self._drag_x1) >= 4 or abs(my - self._drag_y1) >= 4:
+                                self._drag_x1 = mx
+                                self._drag_y1 = my
+                                self._dirty.set()
+                    elif msg_id == WM_MOUSEWHEEL and self._alt_held:
+                        raw_delta = ctypes.c_short((int(info.mouseData) >> 16) & 0xFFFF).value
+                        step = 1 if raw_delta > 0 else -1
+                        if self._state_lock.acquire(blocking=False):
+                            try:
+                                chain_len = len(self._hover_chain)
+                                cur_idx = self._chain_depth_idx
+                                nxt_idx = max(0, min(chain_len - 1, cur_idx + step)) if chain_len > 0 else 0
+                                if chain_len > 1 and nxt_idx != cur_idx:
+                                    self._chain_depth_idx = nxt_idx
+                                    self._scale_factor = 1.0
+                                    self._wheel_bias = max(-4, min(4, int(self._wheel_bias) + step))
+                                else:
+                                    self._scale_factor = max(0.45, min(2.0, round(self._scale_factor + step * 0.15, 2)))
+                            finally:
+                                self._state_lock.release()
+                        self._dirty.set()
+                        return 1
+                    elif msg_id == WM_LBUTTONDOWN and self._alt_held:
+                        self._dragging = True
+                        self._drag_x0 = mx
+                        self._drag_y0 = my
                         self._drag_x1 = mx
                         self._drag_y1 = my
                         self._dirty.set()
-                elif msg_id == WM_MOUSEWHEEL and self._alt_held:
-                    raw_delta = ctypes.c_short((int(info.mouseData) >> 16) & 0xFFFF).value
-                    step = 1 if raw_delta > 0 else -1
-                    with self._state_lock:
-                        chain_len = len(self._hover_chain)
-                        cur_idx = self._chain_depth_idx
-                        nxt_idx = max(0, min(chain_len - 1, cur_idx + step)) if chain_len > 0 else 0
-                        if chain_len > 1 and nxt_idx != cur_idx:
-                            self._chain_depth_idx = nxt_idx
-                            self._scale_factor = 1.0
-                            self._wheel_bias = max(-4, min(4, int(self._wheel_bias) + step))
-                        else:
-                            self._scale_factor = max(0.45, min(2.0, round(self._scale_factor + step * 0.15, 2)))
-                    self._dirty.set()
-                    return 1
-                elif msg_id == WM_LBUTTONDOWN and self._alt_held:
-                    self._dragging = True
-                    self._drag_x0 = mx
-                    self._drag_y0 = my
-                    self._drag_x1 = mx
-                    self._drag_y1 = my
-                    self._dirty.set()
-                    return 1
-                elif msg_id == WM_LBUTTONUP and self._dragging:
-                    self._dragging = False
-                    dragged = abs(mx - self._drag_x0) >= 12 or abs(my - self._drag_y0) >= 12
-                    self._pending_click = (self._drag_x0, self._drag_y0, mx, my, dragged)
-                    return 1
-                elif msg_id == WM_RBUTTONUP and self._alt_held:
-                    self._stopped_via_escape = True
-                    self._stop.set()
-                    return 1
-            return USER32.CallNextHookEx(wintypes.HANDLE(self._mouse_hook_handle), n_code, w_param, l_param)
+                        return 1
+                    elif msg_id == WM_LBUTTONUP and self._dragging:
+                        self._dragging = False
+                        dragged = abs(mx - self._drag_x0) >= 12 or abs(my - self._drag_y0) >= 12
+                        try:
+                            self._capture_queue.put_nowait((self._drag_x0, self._drag_y0, mx, my, dragged))
+                        except queue.Full:
+                            pass
+                        return 1
+                    elif msg_id == WM_RBUTTONUP and self._alt_held:
+                        self._stopped_via_escape = True
+                        self._stop.set()
+                        return 1
+            except Exception:
+                pass
+            return USER32.CallNextHookEx(None, n_code, w_param, l_param)
 
         self._wnd_proc_ref = WNDPROC(_wnd_proc)
         self._mouse_hook_ref = HOOKPROC(_mouse_hook_proc)
@@ -702,8 +765,59 @@ class NativeRegionInspectorOverlay:
                 self._client.close()
             return
 
-        self._mouse_hook_handle = int(USER32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_hook_ref, None, 0) or 0)
+        # Dedicated ultra-lightweight thread exclusively for WH_MOUSE_LL so _paint() / GDI can NEVER stall system mouse input.
+        hook_ready = threading.Event()
+
+        def _hook_worker() -> None:
+            self._hook_thread_id = int(ctypes.windll.kernel32.GetCurrentThreadId())
+            hk = int(USER32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_hook_ref, None, 0) or 0)
+            self._mouse_hook_handle = hk
+            hook_ready.set()
+            if not hk:
+                return
+            hmsg = MSG()
+            try:
+                while not self._stop.is_set() and USER32.GetMessageW(ctypes.byref(hmsg), None, 0, 0) > 0:
+                    USER32.TranslateMessage(ctypes.byref(hmsg))
+                    USER32.DispatchMessageW(ctypes.byref(hmsg))
+            finally:
+                if self._mouse_hook_handle:
+                    USER32.UnhookWindowsHookEx(wintypes.HANDLE(self._mouse_hook_handle))
+                    self._mouse_hook_handle = 0
+                self._hook_thread_id = 0
+
+        hook_thread = threading.Thread(target=_hook_worker, name="ZeroNoiseInspectorHook", daemon=True)
+        hook_thread.start()
+        hook_ready.wait(timeout=1.5)
+
         self._paint()
+
+        def _probe_worker() -> None:
+            while not self._stop.is_set():
+                self._probe_wake.wait(timeout=0.5)
+                self._probe_wake.clear()
+                if self._stop.is_set():
+                    break
+                with self._state_lock:
+                    req = self._probe_req_xy
+                    self._probe_req_xy = None
+                if req is not None:
+                    self._run_probe_async(req[0], req[1])
+
+        def _capture_worker() -> None:
+            while not self._stop.is_set():
+                try:
+                    item = self._capture_queue.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if item is None or self._stop.is_set():
+                    break
+                self._capture_and_submit(*item)
+
+        probe_thread = threading.Thread(target=_probe_worker, name="ZeroNoiseInspectorProbe", daemon=True)
+        probe_thread.start()
+        capture_thread = threading.Thread(target=_capture_worker, name="ZeroNoiseInspectorCapture", daemon=True)
+        capture_thread.start()
 
         deadline = (time.monotonic() + float(duration_sec)) if duration_sec else None
         msg = MSG()
@@ -734,33 +848,22 @@ class NativeRegionInspectorOverlay:
                         self._probe_x = -99999
                     self._dirty.set()
 
-                if self._pending_click is not None:
-                    args = self._pending_click
-                    self._pending_click = None
-                    threading.Thread(
-                        target=self._capture_and_submit,
-                        args=args,
-                        daemon=True,
-                    ).start()
-
                 if (
                     self._alt_held
                     and not self._dragging
                     and not self._probe_busy
-                    and (now - self._last_probe_ts) >= 0.06
-                    and (abs(self._cursor_x - self._probe_x) >= 4 or abs(self._cursor_y - self._probe_y) >= 4)
+                    and (now - self._last_probe_ts) >= 0.13
+                    and (abs(self._cursor_x - self._probe_x) >= 8 or abs(self._cursor_y - self._probe_y) >= 8)
                 ):
                     self._probe_x = self._cursor_x
                     self._probe_y = self._cursor_y
                     self._last_probe_ts = now
-                    self._probe_busy = True
-                    threading.Thread(
-                        target=self._run_probe_async,
-                        args=(self._probe_x, self._probe_y),
-                        daemon=True,
-                    ).start()
+                    with self._state_lock:
+                        self._probe_busy = True
+                        self._probe_req_xy = (self._probe_x, self._probe_y)
+                    self._probe_wake.set()
 
-                if self._dirty.is_set() and (now - self._last_paint_ts) >= 0.03:
+                if self._dirty.is_set() and (now - self._last_paint_ts) >= 0.045:
                     self._dirty.clear()
                     self._paint()
 
@@ -775,14 +878,25 @@ class NativeRegionInspectorOverlay:
             pass
         finally:
             self._stop.set()
-            if self._mouse_hook_handle:
-                USER32.UnhookWindowsHookEx(wintypes.HANDLE(self._mouse_hook_handle))
-                self._mouse_hook_handle = 0
+            self._probe_wake.set()
+            try:
+                self._capture_queue.put_nowait(None)
+            except Exception:
+                pass
+            if self._hook_thread_id:
+                try:
+                    USER32.PostThreadMessageW(wintypes.DWORD(self._hook_thread_id), WM_QUIT, 0, 0)
+                except Exception:
+                    pass
+            hook_thread.join(timeout=2.0)
             for h in self._own_hwnds():
                 USER32.DestroyWindow(wintypes.HWND(h))
             self._hud_hwnd = 0
             self._hover_hwnd = 0
             self._pick_hwnds.clear()
+            self._pick_paint_state.clear()
+            self._hover_paint_sig = None
+            self._hover_visible = False
             if self._stopped_via_escape:
                 self._notify_stopped()
             if self._owns_client:

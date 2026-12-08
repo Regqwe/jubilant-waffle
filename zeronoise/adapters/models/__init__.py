@@ -12,6 +12,7 @@ from zeronoise.adapters.models.base import (
 )
 from zeronoise.adapters.models.decision import LLMDecisionModel
 from zeronoise.adapters.models.google import GeminiEmbeddingModel, GeminiLLMModel
+from zeronoise.adapters.models.local_embed import LocalOnnxEmbeddingModel, is_local_onnx_runtime_available
 from zeronoise.adapters.models.ocr import VisionOCRModel
 from zeronoise.adapters.models.openai_compat import OpenAICompatEmbeddingModel, OpenAICompatLLMModel
 from zeronoise.adapters.models.router import ModelRouter
@@ -27,6 +28,8 @@ __all__ = [
     "detect_image_mime",
     "GeminiLLMModel",
     "GeminiEmbeddingModel",
+    "LocalOnnxEmbeddingModel",
+    "is_local_onnx_runtime_available",
     "OpenAICompatLLMModel",
     "OpenAICompatEmbeddingModel",
     "VisionOCRModel",

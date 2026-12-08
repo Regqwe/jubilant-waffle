@@ -86,6 +86,7 @@ class SqliteDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_vec_origin ON semantic_vectors(origin);
                 CREATE INDEX IF NOT EXISTS idx_vec_label ON semantic_vectors(label);
+                CREATE INDEX IF NOT EXISTS idx_vec_dim ON semantic_vectors(dim);
                 CREATE INDEX IF NOT EXISTS idx_vec_ts ON semantic_vectors(ts);
 
                 CREATE TABLE IF NOT EXISTS model_meta (
@@ -538,7 +539,7 @@ class SqliteEventLogRepo:
                     bucket = "local_only"
                 elif layer in {"deferred", "deferred_batch", "fallback_offline"}:
                     bucket = "deferred"
-                elif ":decision" in layer or ":vision" in layer:
+                elif ":decision" in layer or ":vision" in layer or ":llm" in layer:
                     bucket = "l1_decision"
                 elif ":text" in layer:
                     bucket = "l2_generative"
@@ -550,6 +551,12 @@ class SqliteEventLogRepo:
                 else:
                     funnel[bucket]["allow"] += cnt
             return funnel
+
+    def clear_all(self) -> int:
+        with self.db.lock:
+            cur = self.db.conn.execute("DELETE FROM events")
+            self.db.conn.commit()
+            return cur.rowcount
 
 
 class SqliteVectorStoreRepo:
@@ -596,6 +603,20 @@ class SqliteVectorStoreRepo:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def list_user_entries_other_dim(self, dim: int, *, limit: int = 500) -> list[dict[str, Any]]:
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                """
+                SELECT id, ts, text, domain_or_app, label, weight, origin, dim
+                FROM semantic_vectors
+                WHERE origin = 'user' AND dim != ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (int(dim), max(1, min(int(limit), 2000))),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def delete(self, vector_id: int) -> bool:
         with self.db.lock:
             cur = self.db.conn.execute("DELETE FROM semantic_vectors WHERE id = ?", (vector_id,))
@@ -605,6 +626,12 @@ class SqliteVectorStoreRepo:
     def delete_by_origin(self, origin: str) -> int:
         with self.db.lock:
             cur = self.db.conn.execute("DELETE FROM semantic_vectors WHERE origin = ?", (origin,))
+            self.db.conn.commit()
+            return cur.rowcount
+
+    def delete_other_dims(self, keep_dim: int) -> int:
+        with self.db.lock:
+            cur = self.db.conn.execute("DELETE FROM semantic_vectors WHERE dim != ?", (int(keep_dim),))
             self.db.conn.commit()
             return cur.rowcount
 
@@ -637,6 +664,13 @@ class SqliteVectorStoreRepo:
                 (key, value),
             )
             self.db.conn.commit()
+
+    def clear_all(self) -> int:
+        with self.db.lock:
+            cur = self.db.conn.execute("DELETE FROM semantic_vectors")
+            self.db.conn.execute("DELETE FROM model_meta")
+            self.db.conn.commit()
+            return cur.rowcount
 
 
 class SqliteRuleStoreRepo:
@@ -756,6 +790,15 @@ class SqliteRuleStoreRepo:
                 self.revision += 1
                 return True
             return False
+
+    def clear_all(self) -> int:
+        with self.db.lock:
+            cur = self.db.conn.execute("DELETE FROM rules")
+            self.db.conn.execute("DELETE FROM pending_review")
+            self.db.conn.execute("DELETE FROM rule_proposals")
+            self.db.conn.commit()
+            self.revision += 1
+            return cur.rowcount
 
     def enqueue_pending(
         self,

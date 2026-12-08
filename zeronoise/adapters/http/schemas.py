@@ -112,8 +112,13 @@ class DomainsPatchDTO(BaseModel):
     hard_block_domains: list[str] | None = None
     blocked_domains: list[str] | None = None
     allowed_domains: list[str] | None = None
+    allowed_url_patterns: list[str] | None = None
+    allowed_apps: list[str] | None = None
     blocked_url_patterns: list[str] | None = None
     blocked_keywords: list[str] | None = None
+    blocked_apps: list[str] | None = None
+    blocked_title_regexes: list[str] | None = None
+    blocked_channels: list[str] | None = None
 
 
 class EngineProfilePatchDTO(BaseModel):
@@ -179,6 +184,20 @@ class AgentConfigPatchDTO(BaseModel):
     pet_visible: bool | None = None
     pet_dock_y_ratio: float | None = None
     pet_collapsed: bool | None = None
+    pet_widget_mode: Literal["pet", "timer"] | None = None
+
+
+class TimerConfigPatchDTO(BaseModel):
+    focus_minutes: int | None = Field(default=None, ge=1, le=240)
+    break_minutes: int | None = Field(default=None, ge=1, le=120)
+    auto_start_break: bool | None = None
+    auto_start_focus: bool | None = None
+    pause_filtering_on_break: bool | None = None
+
+
+class TimerActionDTO(BaseModel):
+    action: Literal["start_focus", "start_break", "pause", "resume", "toggle_pause", "skip", "stop"]
+    minutes: int | None = Field(default=None, ge=1, le=240)
 
 
 class WindowsConfigPatchDTO(BaseModel):
@@ -257,3 +276,20 @@ class AbstractTestDTO(BaseModel):
     text: str
     app_or_domain: str = ""
     description: str = ""
+
+
+class ExploreChatDTO(BaseModel):
+    message: str
+    include_images: bool = True
+
+
+class ExploreApplyDTO(BaseModel):
+    action_ids: list[str] | None = None
+
+
+class ExploreResetDTO(BaseModel):
+    clear_samples: bool = False
+
+
+class NetworkStartDTO(BaseModel):
+    mode: Literal["local", "system_proxy"] | None = None

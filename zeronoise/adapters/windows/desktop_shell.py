@@ -18,6 +18,7 @@ from typing import Any
 from zeronoise.adapters.windows.glass_renderer import (
     render_glass_border_strip_bgra,
     render_mascot_bgra,
+    render_timer_widget_bgra,
 )
 from zeronoise.adapters.windows.region_inspector import NativeRegionInspectorOverlay
 from zeronoise.adapters.windows.win32_common import (
@@ -30,17 +31,25 @@ from zeronoise.adapters.windows.win32_common import (
     POINT,
     SW_HIDE,
     SW_SHOWNOACTIVATE,
+    ShellTrayIcon,
     TME_LEAVE,
     TRACKMOUSEEVENT,
     USER32,
     WNDPROC,
+    WM_APP,
+    WM_CLOSE,
+    WM_CONTEXTMENU,
     WM_DESTROY,
+    WM_ENDSESSION,
     WM_HOTKEY,
+    WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN,
     WM_LBUTTONUP,
+    WM_MBUTTONUP,
     WM_MOUSELEAVE,
     WM_MOUSEMOVE,
     WM_NCHITTEST,
+    WM_QUERYENDSESSION,
     WM_QUIT,
     WM_RBUTTONUP,
     WS_EX_LAYERED,
@@ -51,6 +60,7 @@ from zeronoise.adapters.windows.win32_common import (
     WS_POPUP,
     close_window_gracefully,
     enable_per_monitor_dpi_v2,
+    find_all_windows_by_title_substring,
     find_window_by_title_substring,
     focus_window,
     get_work_area,
@@ -58,9 +68,26 @@ from zeronoise.adapters.windows.win32_common import (
     position_and_focus_window,
     register_window_class,
     set_exclude_from_capture,
+    set_window_icon,
+    show_popup_menu,
     update_layered_window_bgra,
 )
 from zeronoise.config import EnvOverrides
+from zeronoise.runtime_paths import resource_path
+
+WM_TRAY_ICON = WM_APP + 20
+_MENU_OPEN_DECK = 1001
+_MENU_EXPLORE = 1002
+_MENU_TOGGLE_PAUSE = 1003
+_MENU_TOGGLE_NET = 1004
+_MENU_TOGGLE_PET_VIS = 1005
+_MENU_TOGGLE_PET_COLLAPSE = 1006
+_MENU_TOGGLE_WIDGET_MODE = 1007
+_MENU_TIMER_START_FOCUS = 1008
+_MENU_TIMER_START_BREAK = 1009
+_MENU_TIMER_PAUSE_RESUME = 1010
+_MENU_TIMER_STOP = 1011
+_MENU_QUIT_APP = 1099
 
 
 def compute_centered_deck_rect(work_area: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
@@ -89,10 +116,11 @@ def find_edge_executable() -> str | None:
 
 
 class DesktopShellRunner:
-    """Manages hideable Liquid Glass screen border + right-side mascot pet + Edge Command Deck."""
+    """Manages native Windows system tray, hideable Liquid Glass border, right-side mascot pet, and Edge Command Deck."""
 
     BORDER_CLASS = "ZeroNoiseGlassBorderClass"
     PET_CLASS = "ZeroNoiseMascotPetClass"
+    TRAY_CLASS = "ZeroNoiseTrayHostClass"
     HOTKEY_ID = 101
     HOTKEY_INSPECT_ID = 102
 
@@ -102,20 +130,23 @@ class DesktopShellRunner:
         env: EnvOverrides | None = None,
         border_px: int = 5,
         core_client: Any = None,
+        on_shutdown_requested: Any = None,
     ) -> None:
         self.env = env
         self.border_px = max(3, int(border_px))
         self._owns_client = core_client is None
+        self._on_shutdown_requested = on_shutdown_requested
         self.client = core_client or CoreWorkerClient(
             worker_id="shell_heavy",
             role="shell",
-            topics=["policy", "agent", "shell", "budget", "audit", "decisions", "config"],
+            topics=["policy", "agent", "shell", "budget", "audit", "decisions", "config", "timer"],
             env=env,
         )
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._border_dirty = threading.Event()
         self._pet_dirty = threading.Event()
+        self._tray_tip_dirty = threading.Event()
 
         self._frame_visible = True
         self._drawer_open = False
@@ -125,9 +156,20 @@ class DesktopShellRunner:
         self._pet_visible = True
         self._pet_dock_y_ratio = 0.84
         self._pet_collapsed = False
+        self._pet_widget_mode = "pet"
+        self._timer_state: dict[str, Any] = {
+            "phase": "idle",
+            "running": False,
+            "paused": False,
+            "remaining_sec": 1500,
+            "total_sec": 1500,
+            "progress": 0.0,
+            "formatted": "25:00",
+        }
         self._local_only = False
         self._alert_count = 0
         self._frame_darkness = 0.75
+        self._net_online = False
 
         self._hovered = False
         self._dragging = False
@@ -139,18 +181,240 @@ class DesktopShellRunner:
 
         self._border_hwnds: list[int] = []
         self._pet_hwnd: int = 0
+        self._tray_hwnd: int = 0
+        self._tray_icon: ShellTrayIcon | None = None
+        self._taskbar_created_msg: int = 0
+        self._tray_balloon_shown: bool = False
+        self._deck_was_seen_open: bool = False
+        self._ui_thread_id: int = 0
         self._drawer_proc: subprocess.Popen[bytes] | None = None
         self._last_launch_ts: float = 0.0
         self._inspector_runner: NativeRegionInspectorOverlay | None = None
         self._inspector_thread: threading.Thread | None = None
         self._border_proc_ref: WNDPROC | None = None
         self._pet_proc_ref: WNDPROC | None = None
+        self._tray_proc_ref: WNDPROC | None = None
 
         self._border_cache: dict[tuple[Any, ...], bytes] = {}
         self._pet_cache: dict[tuple[Any, ...], bytes] = {}
 
     def stop(self) -> None:
         self._stop.set()
+        tid = self._ui_thread_id
+        if tid and USER32 is not None:
+            try:
+                USER32.PostThreadMessageW(wintypes.DWORD(tid), WM_QUIT, 0, 0)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _icon_path() -> Path:
+        return resource_path("assets", "zeronoise.ico")
+
+    def _tray_tooltip(self) -> str:
+        with self._lock:
+            mode = self._filter_mode
+            net = self._net_online
+            ts = dict(self._timer_state)
+        mode_ru = "Пауза" if mode == "paused" else ("Баланс" if mode == "balanced" else "Фокус")
+        net_ru = "Сеть: Вкл" if net else "Сеть: Выкл"
+        phase = str(ts.get("phase") or "idle")
+        timer_part = ""
+        if phase != "idle":
+            p_ru = "Перерыв" if phase == "break" else "Таймер"
+            timer_part = f" · {p_ru} {ts.get('formatted', '00:00')}"
+        return f"ZeroNoise — {mode_ru} · {net_ru}{timer_part}"[:120]
+
+    def _request_full_shutdown(self) -> None:
+        cb = self._on_shutdown_requested
+        self.stop()
+        if callable(cb):
+            try:
+                cb()
+                return
+            except Exception:
+                pass
+
+        def _post_quit() -> None:
+            try:
+                self.client.post("/api/app/shutdown", {})
+            except Exception:
+                pass
+
+        threading.Thread(target=_post_quit, name="ZeroNoiseShutdownReq", daemon=True).start()
+
+    def _show_context_menu(self, anchor_hwnd: int, *, include_pet_collapse: bool = False) -> None:
+        with self._lock:
+            is_paused = self._filter_mode == "paused"
+            pet_vis = self._pet_visible
+            pet_col = self._pet_collapsed
+            widget_mode = self._pet_widget_mode
+            net_on = self._net_online
+            ts = dict(self._timer_state)
+        t_phase = str(ts.get("phase") or "idle")
+        t_running = bool(ts.get("running"))
+        items: list[dict[str, Any]] = [
+            {"id": _MENU_OPEN_DECK, "label": "Открыть ZeroNoise", "default": True},
+            {"id": _MENU_EXPLORE, "label": "Режим исследования (Alt + ИИ)"},
+            {"id": _MENU_TOGGLE_PAUSE, "label": "Продолжить фильтрацию" if is_paused else "Пауза фильтрации"},
+            {"id": _MENU_TOGGLE_NET, "label": "Выключить сетевой перехват" if net_on else "Включить сетевой перехват"},
+            {"separator": True},
+            {
+                "id": _MENU_TOGGLE_WIDGET_MODE,
+                "label": "Показать питомца ИИ вместо таймера" if widget_mode == "timer" else "Показать таймер вместо питомца ИИ",
+            },
+            {"id": _MENU_TIMER_START_FOCUS, "label": "Старт таймера фокуса"},
+            {"id": _MENU_TIMER_START_BREAK, "label": "Начать перерыв (пауза фильтра)"},
+        ]
+        if t_phase != "idle":
+            items.append(
+                {
+                    "id": _MENU_TIMER_PAUSE_RESUME,
+                    "label": "Пауза таймера" if t_running else "Продолжить таймер",
+                }
+            )
+            items.append({"id": _MENU_TIMER_STOP, "label": "Сбросить таймер"})
+        items.extend(
+            [
+                {"separator": True},
+                {"id": _MENU_TOGGLE_PET_VIS, "label": "Скрыть виджет" if pet_vis else "Показать виджет"},
+            ]
+        )
+        if include_pet_collapse:
+            items.append(
+                {
+                    "id": _MENU_TOGGLE_PET_COLLAPSE,
+                    "label": "Развернуть виджет" if pet_col else "Свернуть виджет в точку",
+                }
+            )
+        items.extend(
+            [
+                {"separator": True},
+                {"id": _MENU_QUIT_APP, "label": "Выйти из ZeroNoise"},
+            ]
+        )
+        cmd = show_popup_menu(anchor_hwnd, items)
+        self._handle_menu_command(cmd)
+
+    def _handle_menu_command(self, cmd: int) -> None:
+        if cmd == _MENU_OPEN_DECK:
+            self._toggle_drawer(True)
+        elif cmd == _MENU_EXPLORE:
+            self._start_inspector()
+            threading.Thread(
+                target=lambda: self._safe_post("/api/inspector/session/start", {}),
+                daemon=True,
+            ).start()
+        elif cmd == _MENU_TOGGLE_PAUSE:
+            with self._lock:
+                next_mode = "focus" if self._filter_mode == "paused" else "paused"
+                self._filter_mode = next_mode
+            self._border_dirty.set()
+            self._pet_dirty.set()
+            self._tray_tip_dirty.set()
+            threading.Thread(
+                target=lambda: self._safe_put("/api/policy", {"mode": next_mode}),
+                daemon=True,
+            ).start()
+        elif cmd == _MENU_TOGGLE_NET:
+            with self._lock:
+                want_stop = self._net_online
+
+            def _toggle_net() -> None:
+                try:
+                    res = self.client.post("/api/network/stop" if want_stop else "/api/network/start", {})
+                    running = bool(res.get("running")) if isinstance(res, dict) else (not want_stop)
+                    with self._lock:
+                        self._net_online = running
+                    self._tray_tip_dirty.set()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_toggle_net, name="ZeroNoiseTrayNet", daemon=True).start()
+        elif cmd == _MENU_TOGGLE_PET_VIS:
+            with self._lock:
+                self._pet_visible = not self._pet_visible
+                nxt = self._pet_visible
+            self._pet_dirty.set()
+            self._persist_pet_patch({"pet_visible": nxt})
+        elif cmd == _MENU_TOGGLE_PET_COLLAPSE:
+            with self._lock:
+                self._pet_collapsed = not self._pet_collapsed
+                nxt = self._pet_collapsed
+            self._pet_dirty.set()
+            self._persist_pet_patch({"pet_collapsed": nxt})
+        elif cmd == _MENU_TOGGLE_WIDGET_MODE:
+            with self._lock:
+                nxt = "pet" if self._pet_widget_mode == "timer" else "timer"
+                self._pet_widget_mode = nxt
+            self._pet_dirty.set()
+            self._persist_pet_patch({"pet_widget_mode": nxt})
+        elif cmd == _MENU_TIMER_START_FOCUS:
+            threading.Thread(
+                target=lambda: self._safe_post("/api/timer/action", {"action": "start_focus"}),
+                daemon=True,
+            ).start()
+        elif cmd == _MENU_TIMER_START_BREAK:
+            threading.Thread(
+                target=lambda: self._safe_post("/api/timer/action", {"action": "start_break"}),
+                daemon=True,
+            ).start()
+        elif cmd == _MENU_TIMER_PAUSE_RESUME:
+            threading.Thread(
+                target=lambda: self._safe_post("/api/timer/action", {"action": "toggle_pause"}),
+                daemon=True,
+            ).start()
+        elif cmd == _MENU_TIMER_STOP:
+            threading.Thread(
+                target=lambda: self._safe_post("/api/timer/action", {"action": "stop"}),
+                daemon=True,
+            ).start()
+        elif cmd == _MENU_QUIT_APP:
+            self._request_full_shutdown()
+
+    def _safe_post(self, path: str, payload: dict[str, Any]) -> None:
+        try:
+            self.client.post(path, payload)
+        except Exception:
+            pass
+
+    def _safe_put(self, path: str, payload: dict[str, Any]) -> None:
+        try:
+            self.client.put(path, payload)
+        except Exception:
+            pass
+
+    def _create_tray_window(self) -> None:
+        assert USER32 is not None
+        hwnd = int(
+            USER32.CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                self.TRAY_CLASS,
+                "ZeroNoise",
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            or 0
+        )
+        if hwnd:
+            self._tray_hwnd = hwnd
+            USER32.RegisterHotKey(wintypes.HWND(hwnd), self.HOTKEY_ID, MOD_CONTROL | MOD_ALT, ord("Z"))
+            USER32.RegisterHotKey(wintypes.HWND(hwnd), self.HOTKEY_INSPECT_ID, MOD_CONTROL | MOD_ALT, ord("X"))
+            tray = ShellTrayIcon(
+                hwnd=hwnd,
+                callback_msg=WM_TRAY_ICON,
+                icon_path=self._icon_path(),
+                tooltip=self._tray_tooltip(),
+            )
+            tray.add()
+            self._tray_icon = tray
 
     def _pet_size(self) -> int:
         with self._lock:
@@ -273,8 +537,6 @@ class DesktopShellRunner:
         if hwnd:
             set_exclude_from_capture(hwnd)
             self._pet_hwnd = hwnd
-            USER32.RegisterHotKey(wintypes.HWND(hwnd), self.HOTKEY_ID, MOD_CONTROL | MOD_ALT, ord("Z"))
-            USER32.RegisterHotKey(wintypes.HWND(hwnd), self.HOTKEY_INSPECT_ID, MOD_CONTROL | MOD_ALT, ord("X"))
             self._paint_pet()
 
     def _current_pet_state(self) -> str:
@@ -300,27 +562,59 @@ class DesktopShellRunner:
             hovered = self._hovered
             alerts = self._alert_count
             phase = self._phase % 12
+            widget_mode = self._pet_widget_mode
+            t_state = dict(self._timer_state)
         if not visible:
             USER32.ShowWindow(wintypes.HWND(self._pet_hwnd), SW_HIDE)
             return
 
         px, py, size = self._pet_coords()
-        state = self._current_pet_state()
-        cache_key = (size, state, theme, phase, hovered, alerts > 0, collapsed)
-        bgra = self._pet_cache.get(cache_key)
-        if bgra is None:
-            if len(self._pet_cache) > 96:
-                self._pet_cache.clear()
-            bgra = render_mascot_bgra(
+        if widget_mode == "timer":
+            t_phase = str(t_state.get("phase") or "idle")
+            rem_sec = int(t_state.get("remaining_sec") or 0)
+            prog = float(t_state.get("progress") or 0.0)
+            t_paused = bool(t_state.get("paused"))
+            cache_key: tuple[Any, ...] = (
+                "timer",
                 size,
-                state=state,
-                theme=theme,
-                phase=phase,
-                hovered=hovered,
-                alert_count=alerts,
-                collapsed=collapsed,
+                t_phase,
+                rem_sec,
+                round(prog, 2),
+                t_paused,
+                hovered,
+                collapsed,
             )
-            self._pet_cache[cache_key] = bgra
+            bgra = self._pet_cache.get(cache_key)
+            if bgra is None:
+                if len(self._pet_cache) > 96:
+                    self._pet_cache.clear()
+                bgra = render_timer_widget_bgra(
+                    size,
+                    phase=t_phase,
+                    remaining_sec=rem_sec,
+                    progress=prog,
+                    paused=t_paused,
+                    hovered=hovered,
+                    collapsed=collapsed,
+                )
+                self._pet_cache[cache_key] = bgra
+        else:
+            state = self._current_pet_state()
+            cache_key = ("pet", size, state, theme, phase, hovered, alerts > 0, collapsed)
+            bgra = self._pet_cache.get(cache_key)
+            if bgra is None:
+                if len(self._pet_cache) > 96:
+                    self._pet_cache.clear()
+                bgra = render_mascot_bgra(
+                    size,
+                    state=state,
+                    theme=theme,
+                    phase=phase,
+                    hovered=hovered,
+                    alert_count=alerts,
+                    collapsed=collapsed,
+                )
+                self._pet_cache[cache_key] = bgra
         update_layered_window_bgra(self._pet_hwnd, px, py, size, size, bgra)
         USER32.ShowWindow(wintypes.HWND(self._pet_hwnd), SW_SHOWNOACTIVATE)
 
@@ -373,9 +667,12 @@ class DesktopShellRunner:
 
     def _open_drawer_window(self) -> None:
         win_x, win_y, deck_w, deck_h = compute_centered_deck_rect(get_work_area())
+        ico_path = self._icon_path()
         existing_hwnd = self._find_deck_hwnd()
         if existing_hwnd:
+            set_window_icon(existing_hwnd, ico_path)
             position_and_focus_window(existing_hwnd, win_x, win_y, deck_w, deck_h, resize=False)
+            self._deck_was_seen_open = True
             return
         now = time.monotonic()
         if (now - self._last_launch_ts) < 2.5:
@@ -407,26 +704,42 @@ class DesktopShellRunner:
         )
 
         def _center_after_launch() -> None:
-            for _ in range(20):
+            for _ in range(25):
                 if self._stop.is_set():
                     return
                 time.sleep(0.15)
                 hwnd = self._find_deck_hwnd()
                 if hwnd:
+                    set_window_icon(hwnd, ico_path)
                     position_and_focus_window(hwnd, win_x, win_y, deck_w, deck_h, resize=True)
+                    self._deck_was_seen_open = True
                     return
 
         threading.Thread(target=_center_after_launch, name="ZeroNoiseDeckCenter", daemon=True).start()
 
     def _close_drawer_window(self, *, graceful_close: bool = False) -> None:
-        hwnd = self._find_deck_hwnd()
-        if hwnd:
+        hwnds = find_all_windows_by_title_substring(
+            "ZeroNoise Deck",
+            exclude_pid=os.getpid(),
+            process_name="msedge.exe",
+        )
+        for hwnd in hwnds:
             if graceful_close:
                 close_window_gracefully(hwnd)
             else:
                 minimize_window(hwnd)
         if graceful_close:
+            proc = self._drawer_proc
             self._drawer_proc = None
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.wait(timeout=0.9)
+                except Exception:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.8)
+                    except Exception:
+                        pass
 
     def _start_inspector(self) -> None:
         with self._lock:
@@ -467,6 +780,7 @@ class DesktopShellRunner:
                 pol = payload.get("policy") if isinstance(payload.get("policy"), dict) else {}
                 ag = payload.get("agent") if isinstance(payload.get("agent"), dict) else {}
                 bud = payload.get("budget") if isinstance(payload.get("budget"), dict) else {}
+                workers = payload.get("workers") if isinstance(payload.get("workers"), list) else []
                 self._filter_mode = str(pol.get("mode", self._filter_mode))
                 self._agent_mode = str(ag.get("mode", self._agent_mode))
                 self._frame_visible = bool(ag.get("frame_visible", self._frame_visible))
@@ -475,12 +789,20 @@ class DesktopShellRunner:
                 self._pet_visible = bool(ag.get("pet_visible", self._pet_visible))
                 self._pet_dock_y_ratio = float(ag.get("pet_dock_y_ratio", self._pet_dock_y_ratio))
                 self._pet_collapsed = bool(ag.get("pet_collapsed", self._pet_collapsed))
+                self._pet_widget_mode = "timer" if ag.get("pet_widget_mode") == "timer" else "pet"
+                if isinstance(payload.get("timer"), dict) and payload["timer"]:
+                    self._timer_state = dict(payload["timer"])
                 self._local_only = bool(bud.get("local_only_active", self._local_only))
+                self._net_online = any(
+                    isinstance(w, dict) and w.get("worker_id") == "network_mitm" and w.get("status") == "online"
+                    for w in workers
+                )
                 win = payload.get("windows") if isinstance(payload.get("windows"), dict) else {}
                 if win.get("mask_darkness") is not None:
                     self._frame_darkness = max(0.0, min(1.0, float(win["mask_darkness"])))
                 self._border_dirty.set()
                 self._pet_dirty.set()
+                self._tray_tip_dirty.set()
             elif etype == "config.updated" and payload.get("section") == "windows":
                 cfg = payload.get("config") if isinstance(payload.get("config"), dict) else {}
                 if cfg.get("mask_darkness") is not None:
@@ -490,6 +812,13 @@ class DesktopShellRunner:
                 self._filter_mode = str(payload.get("mode", self._filter_mode))
                 self._border_dirty.set()
                 self._pet_dirty.set()
+                self._tray_tip_dirty.set()
+            elif etype == "worker.registered" and payload.get("worker_id") == "network_mitm":
+                self._net_online = True
+                self._tray_tip_dirty.set()
+            elif etype == "worker.offline" and payload.get("worker_id") == "network_mitm":
+                self._net_online = False
+                self._tray_tip_dirty.set()
             elif etype in {"budget.updated", "budget.exhausted"}:
                 self._local_only = bool(payload.get("local_only_active", etype == "budget.exhausted"))
                 self._border_dirty.set()
@@ -512,15 +841,22 @@ class DesktopShellRunner:
                     self._pet_dock_y_ratio = float(payload["pet_dock_y_ratio"])
                 if "pet_collapsed" in payload:
                     self._pet_collapsed = bool(payload["pet_collapsed"])
+                if "pet_widget_mode" in payload:
+                    self._pet_widget_mode = "timer" if payload["pet_widget_mode"] == "timer" else "pet"
                 want_drawer = bool(payload.get("drawer_open", self._drawer_open))
                 if not want_drawer and self._drawer_open:
                     self._drawer_open = False
                     self._close_drawer_window(graceful_close=False)
-                elif want_drawer and not self._drawer_open:
+                elif want_drawer and (not self._drawer_open or not self._find_deck_hwnd()):
                     self._drawer_open = True
                     self._open_drawer_window()
                 self._border_dirty.set()
                 self._pet_dirty.set()
+            elif etype in {"timer.updated", "timer.phase_changed"}:
+                if payload:
+                    self._timer_state = dict(payload)
+                self._pet_dirty.set()
+                self._tray_tip_dirty.set()
             elif etype == "drawer.toggle":
                 want = bool(payload.get("open", False))
                 self._drawer_open = want
@@ -540,10 +876,43 @@ class DesktopShellRunner:
         if USER32 is None:
             return
         enable_per_monitor_dpi_v2()
+        self._ui_thread_id = int(ctypes.windll.kernel32.GetCurrentThreadId())
+        self._taskbar_created_msg = int(USER32.RegisterWindowMessageW("TaskbarCreated") or 0)
 
         def _border_proc(hwnd, msg, wp, lp):
             if msg == WM_NCHITTEST:
                 return HTTRANSPARENT
+            if msg == WM_DESTROY:
+                return 0
+            return USER32.DefWindowProcW(hwnd, msg, wp, lp)
+
+        def _tray_proc(hwnd, msg, wp, lp):
+            if self._taskbar_created_msg and msg == self._taskbar_created_msg:
+                if self._tray_icon is not None:
+                    self._tray_icon.add()
+                return 0
+            if msg == WM_TRAY_ICON:
+                ev_id = int(lp) & 0xFFFF
+                if ev_id in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
+                    self._toggle_drawer(True)
+                    return 0
+                if ev_id in (WM_RBUTTONUP, WM_CONTEXTMENU):
+                    self._show_context_menu(hwnd, include_pet_collapse=False)
+                    return 0
+                return 0
+            if msg == WM_HOTKEY and wp == self.HOTKEY_ID:
+                self._toggle_drawer()
+                return 0
+            if msg == WM_HOTKEY and wp == self.HOTKEY_INSPECT_ID:
+                self._start_inspector()
+                threading.Thread(
+                    target=lambda: self._safe_post("/api/inspector/session/start", {}),
+                    daemon=True,
+                ).start()
+                return 0
+            if msg in (WM_CLOSE, WM_QUERYENDSESSION, WM_ENDSESSION):
+                self._request_full_shutdown()
+                return 1 if msg == WM_QUERYENDSESSION else 0
             if msg == WM_DESTROY:
                 return 0
             return USER32.DefWindowProcW(hwnd, msg, wp, lp)
@@ -600,17 +969,14 @@ class DesktopShellRunner:
                     self._toggle_drawer()
                 return 0
             if msg == WM_RBUTTONUP:
+                self._show_context_menu(hwnd, include_pet_collapse=True)
+                return 0
+            if msg == WM_MBUTTONUP:
                 with self._lock:
-                    self._pet_collapsed = not self._pet_collapsed
-                    nxt = self._pet_collapsed
+                    nxt = "pet" if self._pet_widget_mode == "timer" else "timer"
+                    self._pet_widget_mode = nxt
                 self._pet_dirty.set()
-                self._persist_pet_patch({"pet_collapsed": nxt})
-                return 0
-            if msg == WM_HOTKEY and wp == self.HOTKEY_ID:
-                self._toggle_drawer()
-                return 0
-            if msg == WM_HOTKEY and wp == self.HOTKEY_INSPECT_ID:
-                self._start_inspector()
+                self._persist_pet_patch({"pet_widget_mode": nxt})
                 return 0
             if msg == WM_DESTROY:
                 return 0
@@ -618,9 +984,12 @@ class DesktopShellRunner:
 
         self._border_proc_ref = WNDPROC(_border_proc)
         self._pet_proc_ref = WNDPROC(_pet_proc)
+        self._tray_proc_ref = WNDPROC(_tray_proc)
         register_window_class(self.BORDER_CLASS, self._border_proc_ref)
         register_window_class(self.PET_CLASS, self._pet_proc_ref)
+        register_window_class(self.TRAY_CLASS, self._tray_proc_ref)
 
+        self._create_tray_window()
         self._create_borders()
         self._paint_borders()
         self._create_pet_window()
@@ -637,6 +1006,7 @@ class DesktopShellRunner:
         deadline = (time.monotonic() + float(duration_sec)) if duration_sec else None
         msg = MSG()
         last_anim = time.monotonic()
+        last_deck_poll = time.monotonic()
         try:
             while not self._stop.is_set():
                 now = time.monotonic()
@@ -646,12 +1016,32 @@ class DesktopShellRunner:
                     self._border_dirty.clear()
                     self._paint_borders()
 
-                # Gentle breathing: ~1.2 FPS at rest, ~10 FPS on hover/burst
+                if self._tray_tip_dirty.is_set():
+                    self._tray_tip_dirty.clear()
+                    if self._tray_icon is not None:
+                        self._tray_icon.update_tip(self._tray_tooltip())
+
+                # Detect Deck closed via [X] -> mark drawer_open=False and inform once via tray balloon
+                if (now - last_deck_poll) >= 0.85:
+                    last_deck_poll = now
+                    if self._deck_was_seen_open and not self._find_deck_hwnd():
+                        self._deck_was_seen_open = False
+                        with self._lock:
+                            self._drawer_open = False
+                        if not self._tray_balloon_shown and self._tray_icon is not None:
+                            self._tray_balloon_shown = True
+                            self._tray_icon.show_balloon(
+                                "ZeroNoise работает в трее",
+                                "Фильтрация активна. Нажмите ПКМ по иконке в трее → «Выйти из ZeroNoise», чтобы закрыть полностью.",
+                            )
+
+                # Gentle breathing: ~1.2 FPS at rest, ~10 FPS on hover/burst (skipped in timer mode unless hovered)
                 anim_interval = 0.10 if (self._hovered or now < self._burst_until) else 0.85
                 if (now - last_anim) >= anim_interval:
                     last_anim = now
-                    self._phase = (self._phase + 1) % 12
-                    self._pet_dirty.set()
+                    if self._pet_widget_mode != "timer":
+                        self._phase = (self._phase + 1) % 12
+                        self._pet_dirty.set()
 
                 if self._pet_dirty.is_set():
                     self._pet_dirty.clear()
@@ -667,12 +1057,19 @@ class DesktopShellRunner:
         except KeyboardInterrupt:
             pass
         finally:
+            self._ui_thread_id = 0
             self._stop.set()
+            if self._tray_icon is not None:
+                self._tray_icon.remove()
+                self._tray_icon = None
             self._stop_inspector()
             self._close_drawer_window(graceful_close=True)
+            if self._tray_hwnd:
+                USER32.UnregisterHotKey(wintypes.HWND(self._tray_hwnd), self.HOTKEY_ID)
+                USER32.UnregisterHotKey(wintypes.HWND(self._tray_hwnd), self.HOTKEY_INSPECT_ID)
+                USER32.DestroyWindow(wintypes.HWND(self._tray_hwnd))
+                self._tray_hwnd = 0
             if self._pet_hwnd:
-                USER32.UnregisterHotKey(wintypes.HWND(self._pet_hwnd), self.HOTKEY_ID)
-                USER32.UnregisterHotKey(wintypes.HWND(self._pet_hwnd), self.HOTKEY_INSPECT_ID)
                 USER32.DestroyWindow(wintypes.HWND(self._pet_hwnd))
                 self._pet_hwnd = 0
             for hwnd in self._border_hwnds:

@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="zn-token" content="__ZN_TOKEN__" />
   <title>ZeroNoise Deck</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+  <link rel="icon" type="image/png" href="/shell/static/icon.png" />
   <link rel="stylesheet" href="/shell/static/shell.css" />
 </head>
 <body data-theme="newyear_glass">
@@ -13,21 +15,14 @@
     <header class="deck-header glass-card">
       <div class="brand-row">
         <div class="mascot-badge" id="miniMascot" title="ZeroNoise">
-          <svg viewBox="0 0 48 48" class="mascot-svg" aria-hidden="true">
-            <circle cx="24" cy="27" r="15" class="owl-body" />
-            <circle cx="19" cy="25" r="2.4" class="owl-eye" />
-            <circle cx="29" cy="25" r="2.4" class="owl-eye" />
-            <polygon points="22,29 26,29 24,33" class="owl-beak" />
-            <polygon points="15,15 33,15 27,4" class="owl-hat" />
-            <rect x="14" y="14" width="20" height="3.2" rx="1.6" class="owl-hat-trim" />
-            <circle cx="28" cy="4.5" r="2.6" class="owl-hat-trim" />
-          </svg>
+          <img src="/shell/static/icon.png" alt="ZeroNoise" class="mascot-svg" />
         </div>
         <div>
           <div class="brand-title">
             <span class="dot" id="hubDot"></span>
             ZeroNoise
             <span class="pill-tag" id="localOnlyTag">L0+L1</span>
+            <span class="pill-tag hidden" id="headerTimerBadge">25:00</span>
           </div>
           <div class="brand-sub" id="hubStatusLine">Подключение к ядру...</div>
         </div>
@@ -39,8 +34,11 @@
           <option value="focus">Фокус</option>
           <option value="balanced">Баланс</option>
         </select>
+        <button type="button" id="btnSwitchWidgetMode" class="chip" title="Переключить плавающий виджет на экране между Питомцем ИИ и Таймером">Виджет: Питомец</button>
+        <button type="button" id="btnQuickExplore" class="chip">Исследование</button>
         <button type="button" id="btnQuickNet" class="chip">Сеть: Выкл</button>
-        <button type="button" id="btnCollapseDrawer" class="chip">Свернуть</button>
+        <button type="button" id="btnCollapseDrawer" class="chip" title="Свернуть окно в трей (фильтрация продолжится в фоне)">В трей</button>
+        <button type="button" id="btnHeaderQuit" class="chip danger" title="Полностью закрыть ZeroNoise (остановить прокси, оверлеи и фоновый процесс)">Выход</button>
       </div>
     </header>
 
@@ -49,12 +47,67 @@
     <main class="main-panel glass-card">
       <nav class="tabs-bar">
         <button type="button" class="tab-btn active" id="tabBtnBlocking">Блокировки</button>
+        <button type="button" class="tab-btn" id="tabBtnExplore">Исследование (ИИ)</button>
         <button type="button" class="tab-btn" id="tabBtnLogs">Логи и Сеть</button>
         <button type="button" class="tab-btn" id="tabBtnSettings">Настройки</button>
       </nav>
 
       <div class="tab-scroll">
         <section id="tabBlocking" class="tab-pane active">
+          <div class="sub-card timer-card" id="timerCard">
+            <div class="timer-display-row">
+              <div class="timer-left">
+                <div class="timer-clock" id="timerClock">25:00</div>
+                <div class="timer-meta-col">
+                  <div class="btn-row">
+                    <span class="timer-phase-pill" id="timerPhaseBadge">Ожидание</span>
+                    <span class="badge" id="timerSessionsBadge">Сессий: 0</span>
+                  </div>
+                  <div class="muted" id="timerHintText">Перерыв автоматически ставит ядро на паузу и снимает маски</div>
+                </div>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="btnTimerStartFocus" class="btn-sm primary">Фокус</button>
+                <button type="button" id="btnTimerStartBreak" class="btn-sm">Перерыв</button>
+                <button type="button" id="btnTimerPauseResume" class="btn-sm" disabled>Пауза</button>
+                <button type="button" id="btnTimerSkip" class="btn-sm">Пропустить</button>
+                <button type="button" id="btnTimerStop" class="btn-sm danger" disabled>Стоп</button>
+                <button type="button" id="btnTimerToggleWidget" class="btn-sm">Виджет: Питомец</button>
+              </div>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="timerProgressFill"></div>
+            </div>
+            <div class="timer-settings-row">
+              <label class="timer-num-label">Фокус (мин): <input id="cfgTimerFocusMin" type="number" min="1" max="240" value="25" /></label>
+              <label class="timer-num-label">Перерыв (мин): <input id="cfgTimerBreakMin" type="number" min="1" max="120" value="5" /></label>
+              <label class="chk-row"><input id="chkTimerAutoBreak" type="checkbox" checked /> Авто-перерыв</label>
+              <label class="chk-row"><input id="chkTimerAutoFocus" type="checkbox" checked /> Авто-фокус</label>
+              <label class="chk-row"><input id="chkTimerPauseOnBreak" type="checkbox" checked /> Пауза фильтра в перерыве</label>
+              <button type="button" id="btnSaveTimerCfg" class="btn-sm">Сохранить</button>
+            </div>
+          </div>
+
+          <div class="sub-card" id="exclusionsCard">
+            <div class="row-between">
+              <div>
+                <strong>Исключения (ссылки, сайты и приложения)</strong>
+                <span class="badge" id="exclusionsCountBadge">0</span>
+                <div class="muted">Исключения полностью замыкают контур — без масок, прокси-инъекции и проверки ИИ.</div>
+              </div>
+            </div>
+            <div class="form-row exclusion-form">
+              <select id="exclusionKindSelect" class="compact-select" aria-label="Тип исключения">
+                <option value="allowed_url_pattern">Ссылка / URL</option>
+                <option value="allowed_domain">Сайт / домен</option>
+                <option value="allowed_app">Приложение (.exe)</option>
+              </select>
+              <input id="exclusionValueInput" placeholder="https://youtube.com/watch?v=... , habr.com или Code.exe" />
+              <button type="button" id="btnAddExclusion" class="btn-sm primary">Добавить</button>
+            </div>
+            <div id="exclusionsList" class="full-list"></div>
+          </div>
+
           <div class="sub-card">
             <div class="row-between">
               <span class="field-label">Маска и прозрачность</span>
@@ -87,20 +140,13 @@
 
           <div class="sub-card">
             <div class="row-between">
-              <label class="field-label" for="blockDescriptionInput">Что не должно появляться (инструкция для ИИ)</label>
-              <button type="button" id="btnSaveAbstractPrompt" class="btn-sm primary">Сохранить инструкцию</button>
+              <div>
+                <strong>Управление запретами (только через Исследование ИИ)</strong>
+                <div class="muted">Опишите задачу или выделите блоки через Alt — ИИ сам сгенерирует L0-триггеры, фразы для эмбеддингов, домены, приложения и правила.</div>
+              </div>
+              <button type="button" id="btnOpenExploreFromBlocking" class="btn-sm primary">Открыть Исследование (ИИ)</button>
             </div>
-            <textarea id="blockDescriptionInput" rows="3" placeholder="Опишите конкретно или абстрактно: например, «скрывай политику, прогревы, кликбейтные новости, shorts и рекламу в Telegram, но оставь рабочие чаты и github.com»..."></textarea>
-
-            <div class="explore-bar">
-              <button type="button" id="btnToggleExplore" class="btn-sm">Исследование</button>
-              <span class="badge" id="samplesCountBadge">0</span>
-              <span class="muted" id="exploreHintText">Зажмите Alt и наведите на блок · Alt+Колесо: глубина (сообщение/лента/панель) · Alt+Клик: выбрать</span>
-              <button type="button" id="btnClearSamples" class="btn-sm danger">Очистить</button>
-            </div>
-
-            <div id="samplesList" class="samples-grid"></div>
-            <div id="policySaveResultBox" class="result-banner hidden"></div>
+            <div id="policySummaryBox" class="result-banner hidden"></div>
           </div>
 
           <div class="sub-card">
@@ -118,26 +164,46 @@
           <div class="sub-card">
             <div class="row-between">
               <div>
-                <strong>Правила блокировки</strong>
+                <strong>Активные правила блокировки</strong>
                 <span class="badge" id="rulesCountBadge">0</span>
               </div>
-              <button type="button" id="btnClearAllRules" class="btn-sm danger">Очистить все</button>
-            </div>
-            <div class="form-row">
-              <select id="ruleKindSelect" class="compact-select" aria-label="Тип правила">
-                <option value="blocked_keyword">Ключевое слово</option>
-                <option value="blocked_domain">Домен (блок)</option>
-                <option value="hard_block_domain">Домен (жёсткий блок)</option>
-                <option value="allowed_domain">Домен (белый список)</option>
-                <option value="blocked_url_pattern">URL-паттерн</option>
-                <option value="blocked_app">Приложение (.exe)</option>
-                <option value="blocked_title_regex">Regex заголовка</option>
-                <option value="blocked_channel">Канал / автор</option>
-              </select>
-              <input id="ruleValueInput" placeholder="Значение правила (например, shorts или tiktok.com)" />
-              <button type="button" id="btnAddRule" class="btn-sm primary">Добавить</button>
+              <div class="btn-row">
+                <button type="button" id="btnClearAllRules" class="btn-sm danger">Очистить правила</button>
+                <button type="button" id="btnFullReset" class="btn-sm danger">Полный сброс</button>
+              </div>
             </div>
             <div id="rulesList" class="full-list"></div>
+          </div>
+        </section>
+
+        <section id="tabExplore" class="tab-pane">
+          <div class="sub-card">
+            <div class="explore-bar">
+              <button type="button" id="btnToggleExplore" class="btn-sm primary">Включить Alt-выбор</button>
+              <span class="badge" id="samplesCountBadge">0</span>
+              <span class="muted" id="exploreHintText">Зажмите Alt и кликните/обведите блок · Alt+Колесо: размер · Esc: стоп</span>
+              <button type="button" id="btnClearSamples" class="btn-sm danger">Очистить блоки</button>
+            </div>
+            <div id="samplesList" class="samples-grid"></div>
+          </div>
+
+          <div class="sub-card explore-chat-card">
+            <div class="row-between">
+              <div>
+                <strong>Чат исследования с ИИ</strong>
+                <span class="muted" id="exploreSessionMeta">Память на одну сессию · контекст правил и Alt-блоков</span>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="btnExploreRollback" class="btn-sm danger hidden">Откатить сессию</button>
+                <button type="button" id="btnExploreReset" class="btn-sm">Новая сессия</button>
+              </div>
+            </div>
+            <div id="exploreChatLog" class="explore-chat-log"></div>
+            <div id="exploreActionBanner" class="result-banner hidden"></div>
+            <div class="form-row">
+              <input id="exploreChatInput" placeholder="Напишите ИИ, что скрыть/оставить (например: «убери всё похожее на выделенный блок, кроме работы»)..." />
+              <button type="button" id="btnExploreSend" class="btn-sm primary">Отправить</button>
+            </div>
           </div>
         </section>
 
@@ -147,6 +213,8 @@
               <strong>Сетевой перехват (параллельно с VPN)</strong>
               <div class="btn-row">
                 <button type="button" id="btnNetToggle" class="btn-sm primary">Включить перехват</button>
+                <button type="button" id="btnNetWinDivert" class="btn-sm">WinDivert (в обход расширений)</button>
+                <button type="button" id="btnNetSysProxy" class="btn-sm">Системный прокси</button>
                 <button type="button" id="btnNetCaInstall" class="btn-sm">Установить CA</button>
                 <button type="button" id="btnNetCaRemove" class="btn-sm danger">Удалить CA</button>
               </div>
@@ -216,9 +284,9 @@
               <summary class="muted">Модели и адрес OpenAI API</summary>
               <div class="settings-grid adv-grid">
                 <label>OpenAI Base URL <input id="cfgOpenaiBaseUrl" placeholder="http://127.0.0.1:11434/v1" /></label>
-                <label>Decision-модель <input id="cfgDecisionModel" placeholder="gemini-2.5-flash-lite" /></label>
-                <label>Текстовая модель <input id="cfgTextModel" placeholder="gemini-2.5-flash-lite" /></label>
-                <label>Vision-модель <input id="cfgVisionModel" placeholder="gemini-2.5-flash-lite" /></label>
+                <label>Decision-модель <input id="cfgDecisionModel" placeholder="gemini-2.5-flash" /></label>
+                <label>Текстовая модель <input id="cfgTextModel" placeholder="gemini-2.5-flash" /></label>
+                <label>Vision-модель <input id="cfgVisionModel" placeholder="gemini-2.5-flash" /></label>
                 <label>Embedding-модель <input id="cfgEmbedModel" placeholder="gemini-embedding-001" /></label>
                 <label>Thinking Level
                   <select id="cfgThinkingLevel">
@@ -239,6 +307,10 @@
             <div class="row-between">
               <strong>ModelRouter и стадии пайплайна</strong>
               <span class="muted" id="pipelineStagesLine">Загрузка...</span>
+            </div>
+            <div class="row-between">
+              <span class="muted" id="localEmbedStatusLine">Локальный ONNX-эмбеддер: проверка...</span>
+              <button type="button" id="btnDownloadLocalEmbed" class="btn-sm primary">Скачать ONNX (rubert-tiny2)</button>
             </div>
             <div id="modelsRouterList" class="full-list"></div>
           </div>
@@ -270,7 +342,9 @@
               <div class="btn-row">
                 <button type="button" id="btnToggleFrame" class="chip active">Рамка</button>
                 <button type="button" id="btnTogglePet" class="chip active">Питомец</button>
+                <button type="button" id="btnToggleWidgetModeSettings" class="chip">Виджет: Питомец</button>
                 <button type="button" id="btnClearCache" class="btn-sm">Сбросить кэш</button>
+                <button type="button" id="btnFullResetSettings" class="btn-sm danger">Полный сброс</button>
                 <button type="button" id="btnQuitApp" class="btn-sm danger">Выйти</button>
               </div>
             </div>

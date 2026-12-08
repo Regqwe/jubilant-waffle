@@ -31,12 +31,17 @@ if TYPE_CHECKING:
 
 
 _TELEGRAM_PROCS: frozenset[str] = frozenset({"telegram.exe"})
-_BROWSER_AND_OTHER_GADGET_PROCS: frozenset[str] = frozenset(
+_DESKTOP_CHAT_PROCS: frozenset[str] = frozenset(
     {
         "discord.exe",
         "whatsapp.exe",
         "slack.exe",
         "teams.exe",
+        "ms-teams.exe",
+    }
+)
+_BROWSER_PROCS: frozenset[str] = frozenset(
+    {
         "chrome.exe",
         "msedge.exe",
         "browser.exe",
@@ -120,7 +125,10 @@ class PipelineOrchestrator:
                 oy = oy + 34
                 oh = max(120, oh - 38)
             mask_title = f"ТГК скрыт ZeroNoise · {category}"
-        elif is_whole_win_sensor and proc_low in _BROWSER_AND_OTHER_GADGET_PROCS:
+        elif is_whole_win_sensor and proc_low in _DESKTOP_CHAT_PROCS:
+            oy = oy + 34
+            oh = max(120, oh - 38)
+        elif is_whole_win_sensor and proc_low in _BROWSER_PROCS and category != "заблокированное приложение":
             strip_w = min(max(220, ow - 40), 520)
             strip_h = 42
             ox = ox + max(12, (ow - strip_w) // 2)

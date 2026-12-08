@@ -29,6 +29,7 @@ CensorshipMode = Literal["off", "soft_blur", "strict_hide", "focus_full"]
 AgentMode = Literal["sleep", "assist", "active"]
 NotificationMode = Literal["off", "reactive", "quiet_gateway"]
 ShellTheme = Literal["newyear_glass", "minimal_glass", "off"]
+PetWidgetMode = Literal["pet", "timer"]
 ThinkingLevel = Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"]
 
 
@@ -127,8 +128,13 @@ class DomainLists(BaseModel):
     hard_block_domains: list[str]
     blocked_domains: list[str]
     allowed_domains: list[str]
+    allowed_url_patterns: list[str] = Field(default_factory=list)
+    allowed_apps: list[str] = Field(default_factory=list)
     blocked_url_patterns: list[str]
     blocked_keywords: list[str]
+    blocked_apps: list[str] = Field(default_factory=list)
+    blocked_title_regexes: list[str] = Field(default_factory=list)
+    blocked_channels: list[str] = Field(default_factory=list)
 
 
 class PolicyConfig(BaseModel):
@@ -224,29 +230,32 @@ class NetworkConfig(BaseModel):
             return True
         return any(_host_matches(raw, entry) for entry in self.inject_skip_hosts)
 
-    def build_local_mode_spec(self) -> str:
-        base = (self.mode or "system_proxy").strip()
+    def build_local_mode_spec(self, *, force_local: bool = False) -> str:
+        base = "local" if force_local else (self.mode or "system_proxy").strip()
         if base == "local" and self.target_browser_processes:
             return f"local:{','.join(self.target_browser_processes)}"
         if base == "system_proxy":
             return "regular"
         return base
 
-    def build_proxy_mode_spec(self, *, upstream_proxy: str = "") -> str:
-        base = (self.mode or "system_proxy").strip()
+    def build_proxy_mode_spec(self, *, upstream_proxy: str = "", mode_override: str | None = None) -> str:
+        base = (mode_override or self.mode or "system_proxy").strip()
         if base == "local":
-            return self.build_local_mode_spec()
+            return self.build_local_mode_spec(force_local=True)
         up = (upstream_proxy or "").strip()
         if up:
             return f"upstream:{up}"
         return "regular"
 
-    def build_mitmproxy_ignore_hosts_regex(self) -> str:
+    def build_mitmproxy_ignore_hosts_regex(self, *, extra_hosts: list[str] | tuple[str, ...] = ()) -> str:
         """Builds an anchored host[:port] regex suitable for mitmproxy --ignore-hosts."""
         patterns: list[str] = [r"localhost", r"127\.0\.0\.1", r"\[::1\]", r"::1"]
         seen = {"localhost", "127.0.0.1", "::1"}
-        for entry in self.sni_bypass_hosts:
-            norm = normalize_domain(entry) or entry.strip().lower()
+        for entry in (*self.sni_bypass_hosts, *extra_hosts):
+            raw_entry = (entry or "").strip().lower()
+            if not raw_entry:
+                continue
+            norm = raw_entry if _is_loopback_or_ip(raw_entry) else (normalize_domain(raw_entry) or raw_entry)
             if not norm or norm in seen:
                 continue
             seen.add(norm)
@@ -272,6 +281,20 @@ class AgentConfig(BaseModel):
     pet_visible: bool
     pet_dock_y_ratio: float = Field(ge=0.05, le=0.95)
     pet_collapsed: bool
+    pet_widget_mode: PetWidgetMode = "pet"
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump()
+
+
+class TimerConfig(BaseModel):
+    """Configuration for Focus & Auto-Break Pomodoro timer integrated with Core pause mode."""
+
+    focus_minutes: int = Field(ge=1, le=240)
+    break_minutes: int = Field(ge=1, le=120)
+    auto_start_break: bool
+    auto_start_focus: bool
+    pause_filtering_on_break: bool
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump()
@@ -355,6 +378,7 @@ class AppConfig(BaseModel):
     agent: AgentConfig
     windows: WindowsConfig
     budget: BudgetConfig
+    timer: TimerConfig
 
 
 class EnvOverrides(BaseSettings):
@@ -468,7 +492,7 @@ class ConfigManager:
                 overrides = {
                     k: v
                     for k, v in loaded.items()
-                    if k in {"runtime", "policy", "network", "agent", "windows", "budget"} and isinstance(v, dict)
+                    if k in {"runtime", "policy", "network", "agent", "windows", "budget", "timer"} and isinstance(v, dict)
                 }
             except Exception:
                 overrides = {}
@@ -523,9 +547,13 @@ class ConfigManager:
         with self._lock:
             return self._config.budget.model_copy(deep=True)
 
+    def get_timer(self) -> TimerConfig:
+        with self._lock:
+            return self._config.timer.model_copy(deep=True)
+
     def _update_section(
         self,
-        section: Literal["runtime", "policy", "network", "agent", "windows", "budget"],
+        section: Literal["runtime", "policy", "network", "agent", "windows", "budget", "timer"],
         patch: dict[str, Any],
     ) -> AppConfig:
         clean_patch = {k: v for k, v in patch.items() if v is not None}
@@ -550,6 +578,47 @@ class ConfigManager:
     def update_policy(self, patch: dict[str, Any]) -> PolicyConfig:
         return self._update_section("policy", patch).policy
 
+    def reset_policy_filters(self) -> PolicyConfig:
+        """Resets all user-configured blocking filters/prompts/categories to clean defaults while preserving engine config."""
+        with self._lock:
+            defaults_raw = _read_json_obj(self._defaults_path)
+            def_policy = dict(defaults_raw.get("policy") or {})
+            def_domains = dict(def_policy.get("domains") or {})
+            next_overrides = dict(self._user_overrides)
+            cur_pol_override = dict(next_overrides.get("policy") or {})
+            preserved_policy: dict[str, Any] = {}
+            for keep_key in ("active_engine", "engines", "thresholds"):
+                if keep_key in cur_pol_override:
+                    preserved_policy[keep_key] = cur_pol_override[keep_key]
+            preserved_policy["mode"] = def_policy.get("mode", "focus")
+            preserved_policy["censorship_mode"] = def_policy.get("censorship_mode", "strict_hide")
+            preserved_policy["blocked_categories"] = []
+            preserved_policy["allowed_topics"] = []
+            preserved_policy["custom_prompt"] = ""
+            preserved_policy["domains"] = {
+                "hard_block_domains": list(def_domains.get("hard_block_domains") or []),
+                "blocked_domains": list(def_domains.get("blocked_domains") or []),
+                "allowed_domains": list(def_domains.get("allowed_domains") or []),
+                "allowed_url_patterns": list(def_domains.get("allowed_url_patterns") or []),
+                "allowed_apps": list(def_domains.get("allowed_apps") or []),
+                "blocked_url_patterns": list(def_domains.get("blocked_url_patterns") or []),
+                "blocked_keywords": list(def_domains.get("blocked_keywords") or []),
+                "blocked_apps": list(def_domains.get("blocked_apps") or []),
+                "blocked_title_regexes": list(def_domains.get("blocked_title_regexes") or []),
+                "blocked_channels": list(def_domains.get("blocked_channels") or []),
+            }
+            next_overrides["policy"] = preserved_policy
+            merged = _deep_merge(defaults_raw, next_overrides)
+            rt_patch = self._env.runtime_patch()
+            if rt_patch:
+                merged["runtime"] = _deep_merge(merged.get("runtime", {}), rt_patch)
+            validated = AppConfig.model_validate(merged)
+            self._save_overrides_locked(next_overrides)
+            self._user_overrides = next_overrides
+            self._config = validated
+            self._policy_revision += 1
+            return self._config.policy.model_copy(deep=True)
+
     def update_network(self, patch: dict[str, Any]) -> NetworkConfig:
         return self._update_section("network", patch).network
 
@@ -561,3 +630,6 @@ class ConfigManager:
 
     def update_budget(self, patch: dict[str, Any]) -> BudgetConfig:
         return self._update_section("budget", patch).budget
+
+    def update_timer(self, patch: dict[str, Any]) -> TimerConfig:
+        return self._update_section("timer", patch).timer

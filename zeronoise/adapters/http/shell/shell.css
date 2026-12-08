@@ -126,7 +126,7 @@ html, body {
 
 .tabs-bar {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 6px;
 }
 
@@ -207,6 +207,69 @@ html, body {
 }
 .scope-pill.messages { background: rgba(52, 211, 153, 0.18); color: #6ee7b7; }
 .scope-pill.region { background: rgba(252, 211, 77, 0.20); color: var(--gold); }
+.scope-pill.allow { background: rgba(52, 211, 153, 0.22); color: #a7f3d0; border: 1px solid rgba(52, 211, 153, 0.35); }
+
+.timer-card {
+  background: linear-gradient(135deg, rgba(16, 36, 68, 0.86), rgba(14, 28, 52, 0.88));
+  border-color: rgba(56, 189, 248, 0.32);
+}
+.timer-display-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.timer-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.timer-clock {
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #f8fafc;
+  line-height: 1;
+}
+.timer-meta-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.timer-phase-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.2);
+  color: #cbd5e1;
+}
+.timer-phase-pill.focus { background: rgba(56, 189, 248, 0.22); color: #7dd3fc; }
+.timer-phase-pill.break { background: rgba(52, 211, 153, 0.24); color: #6ee7b7; }
+.timer-phase-pill.paused { background: rgba(251, 191, 36, 0.22); color: #fde68a; }
+.timer-settings-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.timer-num-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.timer-num-label input {
+  width: 62px;
+  padding: 4px 6px;
+  font-size: 11px;
+}
+.exclusion-form .compact-select { flex: 0 0 auto; }
+.exclusion-form input { flex: 1 1 auto; }
 .rule-text-col { flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .rule-raw summary { cursor: pointer; font-size: 10px; color: var(--muted); }
 .rule-raw code { font-family: Consolas, monospace; font-size: 10px; word-break: break-all; color: #cbd5e1; }
@@ -482,6 +545,12 @@ textarea { resize: vertical; min-height: 68px; }
   border-color: rgba(251, 113, 133, 0.50);
   color: #fecdd3;
 }
+.result-banner.pending-banner {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.45);
+  border-style: dashed;
+  color: #bae6fd;
+}
 
 .photo-row {
   display: flex;
@@ -498,4 +567,70 @@ textarea { resize: vertical; min-height: 68px; }
   border: 1px solid rgba(56, 189, 248, 0.40);
   background: #07111f;
   flex-shrink: 0;
+}
+
+.explore-chat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.explore-chat-log {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 310px;
+  min-height: 140px;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 8px;
+  background: rgba(7, 17, 31, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+}
+.chat-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.chat-msg.user {
+  align-self: flex-end;
+  max-width: 86%;
+  background: rgba(56, 189, 248, 0.20);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+.chat-msg.assistant {
+  align-self: flex-start;
+  max-width: 94%;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+.chat-meta {
+  font-size: 10px;
+  color: var(--muted);
+}
+.chat-actions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 4px;
+}
+.chat-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(2, 6, 23, 0.65);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  font-size: 11px;
+}
+.chat-action-row.applied {
+  border-color: rgba(52, 211, 153, 0.45);
+  opacity: 0.78;
 }

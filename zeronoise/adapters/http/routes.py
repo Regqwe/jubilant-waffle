@@ -25,22 +25,31 @@ from zeronoise.adapters.http.schemas import (
     DecisionDTO,
     EngineKeyRequestDTO,
     EngineKeyTestDTO,
+    ExploreApplyDTO,
+    ExploreChatDTO,
+    ExploreResetDTO,
     FeedbackRequestDTO,
     HygieneActionDTO,
     InspectionSampleCreateDTO,
     InspectionSampleNoteDTO,
     MaskImageUploadDTO,
+    NetworkStartDTO,
     NotificationIngestDTO,
     PolicyPatchDTO,
     RuleCreateDTO,
     RuleToggleDTO,
     RuntimePatchDTO,
+    TimerActionDTO,
+    TimerConfigPatchDTO,
     WindowsConfigPatchDTO,
     WorkerRegisterDTO,
 )
 from zeronoise.adapters.network.windows_env import (
     detect_active_vpn_adapters,
+    detect_browser_proxy_extensions,
+    discover_browser_proxy_hosts,
     find_mitmdump_executable,
+    is_local_redirector_available,
     is_mitmproxy_inprocess_available,
     is_windows_admin,
     launch_elevated_network_worker,
@@ -64,7 +73,8 @@ from zeronoise.runtime_paths import resource_path
 
 
 SHELL_DIR = resource_path("zeronoise", "adapters", "http", "shell")
-ALLOWED_SHELL_STATIC_FILES = frozenset({"shell.js", "shell.css"})
+ASSETS_DIR = resource_path("assets")
+ALLOWED_SHELL_STATIC_FILES = frozenset({"shell.js", "shell.css", "icon.png"})
 
 
 def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
@@ -72,9 +82,30 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
 
     def _publish_rules_updated(payload: dict[str, Any]) -> None:
         enriched = dict(payload)
+        policy = container.policy_store.get_policy()
+        sem_metrics = container.semantic_service.metrics()
         enriched["window_region_rules"] = extract_enabled_window_region_rules(
             container.rule_store.list_rules(enabled_only=True)
         )
+        enriched["policy"] = {
+            "mode": policy.mode,
+            "censorship_mode": policy.censorship_mode,
+            "blocked_keywords": list(policy.domains.blocked_keywords),
+            "blocked_apps": list(policy.domains.blocked_apps),
+            "blocked_title_regexes": list(policy.domains.blocked_title_regexes),
+            "blocked_channels": list(policy.domains.blocked_channels),
+            "blocked_domains": list(policy.domains.blocked_domains),
+            "hard_block_domains": list(policy.domains.hard_block_domains),
+            "allowed_domains": list(policy.domains.allowed_domains),
+            "allowed_url_patterns": list(policy.domains.allowed_url_patterns),
+            "allowed_apps": list(policy.domains.allowed_apps),
+            "blocked_url_patterns": list(policy.domains.blocked_url_patterns),
+            "blocked_categories": list(policy.blocked_categories),
+            "allowed_topics": list(policy.allowed_topics),
+            "custom_prompt": policy.custom_prompt,
+            "semantic_vectors_count": int(sem_metrics.get("total_vectors") or 0),
+        }
+        container.network_controller.invalidate_policy_cache()
         container.data_hub.publish(
             HubEvent(type="rules.updated", topic="rules", source="http", payload=enriched)
         )
@@ -92,10 +123,22 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         rendered = raw_html.replace("__ZN_TOKEN__", html.escape(container.api_token, quote=True))
         return HTMLResponse(rendered)
 
+    @app.get("/favicon.ico")
+    def favicon_ico() -> FileResponse:
+        ico = (ASSETS_DIR / "zeronoise.ico").resolve()
+        if not ico.exists():
+            raise HTTPException(status_code=404, detail="Icon not found")
+        return FileResponse(ico, media_type="image/x-icon")
+
     @app.get("/shell/static/{filename}")
     def shell_static_asset(filename: str) -> FileResponse:
         if filename not in ALLOWED_SHELL_STATIC_FILES:
             raise HTTPException(status_code=404, detail="Asset not found")
+        if filename == "icon.png":
+            png = (ASSETS_DIR / "zeronoise.png").resolve()
+            if not png.exists():
+                raise HTTPException(status_code=404, detail="Icon not found")
+            return FileResponse(png, media_type="image/png")
         asset = (SHELL_DIR / filename).resolve()
         if asset.parent != SHELL_DIR.resolve() or not asset.exists():
             raise HTTPException(status_code=404, detail="Asset not found")
@@ -127,6 +170,7 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
             "semantic_memory": container.semantic_service.metrics(),
             "overlay_objects": container.scene_hub.snapshot().count,
             "agent": agent_cfg.to_dict(),
+            "timer": container.timer_service.snapshot().to_dict() if container.timer_service is not None else {},
             "budget": container.budget_guard.snapshot().to_dict(),
             "funnel": container.event_repo.layer_funnel_stats(),
             "workers_count": len(container.data_hub.list_workers()),
@@ -134,11 +178,43 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
 
     @app.get("/api/models", dependencies=[auth_dep])
     def list_models() -> dict[str, Any]:
+        local_emb_status = container.local_embedder.status() if container.local_embedder is not None else {}
         return {
             "active_provider": container.model_router.active_provider(),
+            "embedding_is_local": container.model_router.embedding_is_local(),
+            "local_embedder": local_emb_status,
             "stages": container.orchestrator.stage_names(),
             "models": container.model_router.list_models(),
         }
+
+    @app.get("/api/models/local-embed/status", dependencies=[auth_dep])
+    def local_embed_status() -> dict[str, Any]:
+        if container.local_embedder is None:
+            return {"ready": False, "runtime_available": False, "downloaded": False}
+        return container.local_embedder.status()
+
+    @app.post("/api/models/local-embed/download", dependencies=[auth_dep])
+    async def local_embed_download() -> dict[str, Any]:
+        if container.local_embedder is None:
+            raise HTTPException(status_code=503, detail="Local embedder not configured")
+        res = await container.local_embedder.download_model()
+        if res.get("ready"):
+            dim = int(res.get("dim") or 312)
+            mig = await container.semantic_service.migrate_and_prune_dim(
+                target_dim=dim,
+                model_router=container.model_router,
+                model_name=str(res.get("preset") or ""),
+                reembed_user=True,
+            )
+            await asyncio.to_thread(container.cache_repo.clear)
+            res["migration"] = mig
+            container.log_hub.emit(
+                "INFO",
+                "ai",
+                f"Локальный ONNX-эмбеддер готов ({res.get('preset')}, dim={dim}; "
+                f"перенесено user={mig['reembedded_user']}, очищено старых={mig['pruned_stale']})",
+            )
+        return res
 
     @app.get("/api/hub/state", dependencies=[auth_dep])
     def hub_state() -> dict[str, Any]:
@@ -206,6 +282,52 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         removed = await asyncio.to_thread(container.cache_repo.clear)
         return {"cleared": removed}
 
+    @app.post("/api/system/full-reset", dependencies=[auth_dep])
+    async def full_system_reset() -> dict[str, Any]:
+        """Wipes all rules, semantic vectors, cache, history, samples, overlays, and policy filters while preserving DPAPI keys & CA."""
+        rules_cleared = await asyncio.to_thread(container.rule_store.clear_all)
+        vectors_cleared = await asyncio.to_thread(container.semantic_service.clear_all)
+        cache_cleared = await asyncio.to_thread(container.cache_repo.clear)
+        events_cleared = await asyncio.to_thread(container.event_repo.clear_all)
+        samples_cleared = await asyncio.to_thread(container.inspection_repo.clear_samples)
+        notifs_cleared = await asyncio.to_thread(container.digest_repo.clear)
+        overlays_cleared = container.scene_hub.clear()
+        logs_cleared = container.log_hub.clear()
+        if container.explore_agent is not None:
+            await asyncio.to_thread(container.explore_agent.reset_session, clear_samples=False)
+
+        container.config_manager.reset_policy_filters()
+        container.policy_store.invalidate_cache()
+        effective = container.policy_store.get_policy()
+        container.network_controller.invalidate_policy_cache()
+
+        container.data_hub.publish(
+            HubEvent(
+                type="policy.updated",
+                topic="policy",
+                source="full_reset",
+                payload=effective.to_dict(),
+            )
+        )
+        _publish_rules_updated({"full_reset": True, "cleared": rules_cleared})
+        container.log_hub.emit(
+            "INFO",
+            "system",
+            f"Выполнен полный сброс: правил={rules_cleared}, векторов={vectors_cleared}, событий={events_cleared}",
+        )
+        return {
+            "reset": True,
+            "rules_cleared": rules_cleared,
+            "vectors_cleared": vectors_cleared,
+            "cache_cleared": cache_cleared,
+            "events_cleared": events_cleared,
+            "samples_cleared": samples_cleared,
+            "notifications_cleared": notifs_cleared,
+            "overlays_cleared": overlays_cleared,
+            "logs_cleared": logs_cleared,
+            "policy": effective.to_dict(),
+        }
+
     @app.get("/api/stats", dependencies=[auth_dep])
     async def stats() -> dict[str, Any]:
         st = await asyncio.to_thread(container.event_repo.stats)
@@ -270,7 +392,12 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
             updated = container.policy_store.update_policy(patch)
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
-        container.semantic_service.ensure_dim(updated.active_profile().embed_dim)
+        # Use the REAL runtime embedding dim (local ONNX rubert-tiny2 = 312) instead of the profile default (256),
+        # otherwise a pure mode switch (pause/resume) reloads the memory with 0 vectors of the wrong dimension.
+        container.semantic_service.ensure_dim(
+            container.model_router.effective_embed_dim(updated.active_profile().embed_dim)
+        )
+        container.network_controller.invalidate_policy_cache()
         await asyncio.to_thread(container.cache_repo.clear)
         return updated.to_dict()
 
@@ -452,6 +579,56 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         )
         return {"stopped": True}
 
+    @app.get("/api/explore/session", dependencies=[auth_dep])
+    async def get_explore_session() -> dict[str, Any]:
+        if container.explore_agent is None:
+            raise HTTPException(status_code=503, detail="Explore agent unavailable")
+        snap = container.explore_agent.snapshot()
+        samples = await asyncio.to_thread(container.inspection_repo.list_samples, limit=30)
+        snap["samples_count"] = len(samples)
+        return snap
+
+    @app.post("/api/explore/session/reset", dependencies=[auth_dep])
+    async def reset_explore_session(req: ExploreResetDTO = Body(default_factory=ExploreResetDTO)) -> dict[str, Any]:
+        if container.explore_agent is None:
+            raise HTTPException(status_code=503, detail="Explore agent unavailable")
+        snap = await asyncio.to_thread(container.explore_agent.reset_session, clear_samples=req.clear_samples)
+        return snap
+
+    @app.post("/api/explore/chat", dependencies=[auth_dep])
+    async def explore_chat(req: ExploreChatDTO) -> dict[str, Any]:
+        if container.explore_agent is None:
+            raise HTTPException(status_code=503, detail="Explore agent unavailable")
+        try:
+            res = await container.explore_agent.chat(req.message, include_images=req.include_images)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        container.log_hub.emit(
+            "INFO",
+            "ai",
+            f"Исследование [{res.get('provider', '')}] ({res.get('latency_ms', 0)} мс): "
+            f"предложено действий {len(res.get('proposed_actions') or [])}",
+        )
+        return res
+
+    @app.post("/api/explore/apply", dependencies=[auth_dep])
+    async def explore_apply(req: ExploreApplyDTO = Body(default_factory=ExploreApplyDTO)) -> dict[str, Any]:
+        if container.explore_agent is None:
+            raise HTTPException(status_code=503, detail="Explore agent unavailable")
+        res = await container.explore_agent.apply_actions(req.action_ids)
+        if res.get("applied"):
+            container.log_hub.emit("INFO", "filter", f"Исследование: применено действий ({len(res['applied'])})")
+        return res
+
+    @app.post("/api/explore/rollback", dependencies=[auth_dep])
+    async def explore_rollback() -> dict[str, Any]:
+        if container.explore_agent is None:
+            raise HTTPException(status_code=503, detail="Explore agent unavailable")
+        res = await container.explore_agent.rollback_session()
+        if res.get("rolled_back"):
+            container.log_hub.emit("INFO", "filter", f"Исследование: откат действий ({res['rolled_back']})")
+        return res
+
     @app.post("/api/blocking/test-abstract", dependencies=[auth_dep])
     async def test_abstract_blocking(req: AbstractTestDTO) -> dict[str, Any]:
         """Simulates classification via PipelineOrchestrator with isolated policy_override (zero global mutation)."""
@@ -487,6 +664,7 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
             f"Тест ИИ [{d.layer}] -> {d.verdict} ({d.category}, {latency_ms} мс): {clean_txt[:70]}",
         )
         return {
+            "text": clean_txt,
             "verdict": d.verdict,
             "action": d.action,
             "category": d.category,
@@ -507,12 +685,22 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
 
     @app.post("/api/app/shutdown", dependencies=[auth_dep])
     def shutdown_app() -> dict[str, bool]:
-        container.log_hub.emit("INFO", "system", "Запрошено завершение ZeroNoise через UI")
-        for cb in list(container.shutdown_callbacks):
-            try:
-                cb()
-            except Exception:
-                pass
+        import threading
+
+        container.log_hub.emit("INFO", "system", "Запрошено завершение ZeroNoise")
+        callbacks = list(container.shutdown_callbacks)
+
+        def _trigger() -> None:
+            for cb in callbacks:
+                try:
+                    cb()
+                except Exception:
+                    pass
+
+        if callbacks:
+            t = threading.Timer(0.06, _trigger)
+            t.daemon = True
+            t.start()
         return {"shutting_down": True}
 
     @app.get("/api/agent/config", dependencies=[auth_dep])
@@ -529,6 +717,44 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         payload = updated.to_dict()
         container.data_hub.publish(HubEvent(type="agent.config_updated", topic="agent", source="http", payload=payload))
         return payload
+
+    @app.get("/api/timer", dependencies=[auth_dep])
+    def get_timer() -> dict[str, Any]:
+        if container.timer_service is None:
+            raise HTTPException(status_code=503, detail="Timer service unavailable")
+        return container.timer_service.snapshot().to_dict()
+
+    @app.put("/api/timer/config", dependencies=[auth_dep])
+    def update_timer_config(req: TimerConfigPatchDTO) -> dict[str, Any]:
+        if container.timer_service is None:
+            raise HTTPException(status_code=503, detail="Timer service unavailable")
+        patch = req.model_dump(exclude_unset=True)
+        try:
+            snap = container.timer_service.configure(patch)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
+        return snap.to_dict()
+
+    @app.post("/api/timer/action", dependencies=[auth_dep])
+    def timer_action(req: TimerActionDTO) -> dict[str, Any]:
+        tsvc = container.timer_service
+        if tsvc is None:
+            raise HTTPException(status_code=503, detail="Timer service unavailable")
+        act = req.action
+        if act == "start_focus":
+            return tsvc.start_focus(req.minutes).to_dict()
+        if act == "start_break":
+            return tsvc.start_break(req.minutes).to_dict()
+        if act == "pause":
+            return tsvc.pause().to_dict()
+        if act == "resume":
+            return tsvc.resume().to_dict()
+        if act == "toggle_pause":
+            cur = tsvc.snapshot()
+            return (tsvc.pause() if cur.running else (tsvc.resume() if cur.paused else tsvc.start_focus(req.minutes))).to_dict()
+        if act == "skip":
+            return tsvc.skip().to_dict()
+        return tsvc.stop().to_dict()
 
     @app.get("/api/budget", dependencies=[auth_dep])
     def get_budget_status() -> dict[str, Any]:
@@ -749,20 +975,33 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         return {
             "enabled": net_cfg.enabled,
             "mode": net_cfg.mode,
+            "active_mode": ctrl_status.get("active_mode", ""),
             "is_admin": is_windows_admin(),
             "inprocess_available": is_mitmproxy_inprocess_available(),
+            "windivert_available": is_local_redirector_available(),
             "mitmdump_found": find_mitmdump_executable() is not None,
             "target_browsers": net_cfg.target_browser_processes,
             "ca": ca_status,
             "network_worker_online": net_online,
             "controller": ctrl_status,
             "vpn_adapters": vpn_adapters,
+            "proxy_extensions": await asyncio.to_thread(detect_browser_proxy_extensions),
+            "bypassed_proxy_hosts": sorted(
+                set(await asyncio.to_thread(discover_browser_proxy_hosts))
+                | set(ctrl_status.get("bypassed_proxy_hosts") or [])
+            ),
             "upstream_proxy": ctrl_status.get("upstream_proxy", ""),
         }
 
     @app.post("/api/network/start", dependencies=[auth_dep])
-    async def start_network_interceptor() -> dict[str, Any]:
-        return await asyncio.to_thread(container.network_controller.start, auto_install_ca=True)
+    async def start_network_interceptor(req: NetworkStartDTO | None = Body(default=None)) -> dict[str, Any]:
+        req_mode = req.mode if req is not None else None
+        return await asyncio.to_thread(
+            container.network_controller.start,
+            auto_install_ca=True,
+            mode=req_mode,
+            allow_fallback=(req_mode is None),
+        )
 
     @app.post("/api/network/stop", dependencies=[auth_dep])
     async def stop_network_interceptor() -> dict[str, Any]:
@@ -773,6 +1012,9 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         res = await asyncio.to_thread(container.network_controller.ca_manager.install)
         if res.get("installed"):
             container.log_hub.emit("INFO", "network", "HTTPS-сертификат ZeroNoise установлен в CurrentUser\\Root")
+        container.data_hub.publish(
+            HubEvent(type="network.updated", topic="network", source="http", payload={"ca": res})
+        )
         return res
 
     @app.post("/api/network/ca/remove", dependencies=[auth_dep])
@@ -780,11 +1022,20 @@ def register_routes(app: FastAPI, container: Any, auth_dep: Any) -> None:
         res = await asyncio.to_thread(container.network_controller.ca_manager.remove)
         if res.get("removed"):
             container.log_hub.emit("INFO", "network", "HTTPS-сертификат ZeroNoise удалён из CurrentUser\\Root")
+        container.data_hub.publish(
+            HubEvent(type="network.updated", topic="network", source="http", payload={"ca": res})
+        )
         return res
 
     @app.post("/api/network/start-uac", dependencies=[auth_dep])
     async def start_network_uac() -> dict[str, Any]:
-        return await asyncio.to_thread(launch_elevated_network_worker)
+        res = await asyncio.to_thread(
+            container.network_controller.start,
+            auto_install_ca=True,
+            mode="local",
+            allow_fallback=False,
+        )
+        return {"launched": bool(res.get("started")), **res}
 
     @app.get("/api/feedback", dependencies=[auth_dep])
     async def list_feedback(limit: int = Query(20, ge=1, le=100)) -> dict[str, Any]:

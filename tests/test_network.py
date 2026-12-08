@@ -30,6 +30,7 @@ from zeronoise.core.domain.network import (
     extract_ssr_blocks,
     is_spa_hydrated_html,
     remove_html_spans,
+    replace_html_spans_with_blackout,
     strip_blocked_embeds,
 )
 
@@ -267,6 +268,33 @@ def test_universal_html_embed_stripping_and_ssr_protection() -> None:
     spliced = remove_html_spans(spa_html, [(blocks[0].start, blocks[0].end)])
     assert "/x" not in spliced and "/y" in spliced
 
+    # Precision audit: <aside> wrapping <article>s or containing <nav> sidebar must be skipped
+    nested_ssr = (
+        "<!doctype html><html><body>"
+        '<aside id="sidebar"><nav><a href="/home">Меню навигации</a></nav><p>Разделы сайта</p></aside>'
+        '<aside id="wrapper">'
+        '<article id="a1"><h2><a href="/1">Заголовок статьи 1</a></h2><p>Описание</p></article>'
+        '<article id="a2"><h2><a href="/2">Заголовок статьи 2</a></h2><p>Описание</p></article>'
+        "</aside>"
+        '<aside id="promo"><a href="/ad">Скидка 90% только сегодня</a></aside>'
+        "</body></html>"
+    )
+    nested_blocks = extract_ssr_blocks(nested_ssr, base_url="https://news.example/")
+    tags_and_urls = [(b.tag, b.url) for b in nested_blocks]
+    assert ("article", "https://news.example/1") in tags_and_urls
+    assert ("article", "https://news.example/2") in tags_and_urls
+    assert ("aside", "https://news.example/ad") in tags_and_urls
+    assert len(nested_blocks) == 3  # nav sidebar & wrapper <aside> excluded
+
+    replaced = replace_html_spans_with_blackout(
+        nested_ssr,
+        [(nested_blocks[0].start, nested_blocks[0].end, nested_blocks[0].tag, 'кликбейт <"x">')],
+    )
+    assert "Заголовок статьи 1" not in replaced
+    assert "Заголовок статьи 2" in replaced
+    assert '<article class="zn-ssr-blackout" data-zn-ssr-blackout="1" data-zn-ui="1"' in replaced
+    assert "&lt;&quot;x&quot;&gt;" in replaced
+
 
 def test_virtual_bridge_and_universal_on_the_fly_html_cache_loop(tmp_env) -> None:
     app, service, signer, gemini_calls, asgi_client = _make_core_app_and_service(tmp_env)
@@ -331,6 +359,7 @@ def test_virtual_bridge_and_universal_on_the_fly_html_cache_loop(tmp_env) -> Non
             assert "doubleclick.net" not in html_1
             assert "adfox.ru" not in html_1
             assert "card_shock" not in html_1
+            assert 'class="zn-ssr-blackout"' in html_1 and 'data-zn-ssr-blackout="1"' in html_1
             assert "card_grey" in html_1 and "card_good" in html_1
             assert "/.__zeronoise__/agent.js" in html_1
 
@@ -361,7 +390,7 @@ def test_virtual_bridge_and_universal_on_the_fly_html_cache_loop(tmp_env) -> Non
             assert dec["verdict"] == "BLOCK"
             assert gemini_calls["flash"] == 1
 
-            # 5. Load 2 (fast_only=True): previously learned article now spliced out ON THE FLY with 0 Gemini calls!
+            # 5. Load 2 (fast_only=True): previously learned article now replaced by black slot ON THE FLY with 0 Gemini calls!
             page_2 = FakeFlow(
                 method="GET",
                 host="feed.example",
@@ -375,6 +404,7 @@ def test_virtual_bridge_and_universal_on_the_fly_html_cache_loop(tmp_env) -> Non
             assert gemini_calls["flash"] == 1
             html_2 = (page_2.response_body or b"").decode("utf-8")
             assert "card_grey" not in html_2
+            assert html_2.count('data-zn-ssr-blackout="1"') == 2
             assert "card_good" in html_2
 
             # 6. SPA hydrated HTML skips destructive splicing and passes data-zn-preblocked instead
@@ -549,3 +579,58 @@ def test_launcher_ca_status_mitmproxy_adapter_and_composition(tmp_env) -> None:
     assert isinstance(built, ZeroNoiseMitmAddon)
     assert built.service.config.mode == "system_proxy"
     asyncio.run(built.done())
+
+
+def test_browser_blackout_css_and_strict_agent_js_binding() -> None:
+    import shutil
+    import subprocess
+
+    agent_css = (ASSETS_DIR / "agent.css").read_text(encoding="utf-8")
+    agent_js = (ASSETS_DIR / "agent.js").read_text(encoding="utf-8")
+
+    # Blackout replacement invariants: never collapse .zn-hidden with display:none;
+    # keep exact geometry via visibility:hidden + solid #000000 overlay cover.
+    assert ".zn-hidden {\n  display: none" not in agent_css
+    assert "body:not(.zn-reveal-hidden) .zn-hidden:not(.zn-peek)" in agent_css
+    assert "background: #000000 !important;" in agent_css
+    assert "visibility: hidden !important;" in agent_css
+    assert ".zn-blackout-cover" in agent_css
+    assert "inset: 0 !important;" in agent_css
+    assert ".zn-ssr-blackout" in agent_css
+    # Conditional positioning anchor only for static elements (never break fixed/sticky/absolute)
+    assert ".zn-pos-rel" in agent_css
+    assert ".zn-card-host {\n  position: relative" not in agent_css
+
+    # Strict 1-to-1 DOM binding, clean text isolation, caching, and SPA recycling cleanup
+    for token in (
+        "getCleanText",
+        "isOwnUi",
+        "resolveCardEligibility",
+        "hasBoundAncestor",
+        "hasBoundDescendant",
+        "verdictCache",
+        "inFlightByKey",
+        "ensurePositionAnchor",
+        "ensureBlackoutCover",
+        "reconcileTrackedElements",
+        "zn-blackout-cover",
+        "data-zn-ui",
+        "zn-ssr-blackout",
+    ):
+        assert token in agent_js, f"Missing browser precision primitive: {token}"
+
+    assert "innerHTML" not in agent_js and "outerHTML" not in agent_js and "eval(" not in agent_js
+    assert "X-ZeroNoise-Token" not in agent_js
+    low = agent_js.lower()
+    assert "youtubei" not in low and "ytinitialdata" not in low and "ytd-" not in low
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        proc = subprocess.run(
+            [node_bin, "--check", str(ASSETS_DIR / "agent.js")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"agent.js syntax check failed: {proc.stderr}"
+

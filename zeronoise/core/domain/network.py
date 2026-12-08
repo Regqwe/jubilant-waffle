@@ -78,17 +78,14 @@ def _uses_nonce_or_strict(tokens: list[str]) -> bool:
 
 
 class CspRewriter:
-    """Safely updates enforcing CSP headers to allow the same-origin ZeroNoise script/style/fetch bridge."""
+    """Safely updates enforcing CSP headers (including multi-policy comma-separated CSPs) for the ZeroNoise bridge."""
 
     @staticmethod
-    def rewrite(header_value: str | None, *, nonce: str) -> tuple[str | None, bool]:
-        if header_value is None or not header_value.strip():
-            return header_value, False
-
+    def _rewrite_single_policy(policy_value: str, *, nonce: str) -> tuple[str, bool]:
         directives: list[tuple[str, list[str]]] = []
         index_by_name: dict[str, int] = {}
 
-        for raw_part in header_value.split(";"):
+        for raw_part in policy_value.split(";"):
             part = raw_part.strip()
             if not part:
                 continue
@@ -101,7 +98,7 @@ class CspRewriter:
             directives.append((name, values))
 
         if not directives:
-            return header_value, False
+            return policy_value, False
 
         default_tokens = (
             list(directives[index_by_name["default-src"]][1])
@@ -186,6 +183,24 @@ class CspRewriter:
             for name, vals in directives
         )
         return rebuilt, use_nonce
+
+    @classmethod
+    def rewrite(cls, header_value: str | None, *, nonce: str) -> tuple[str | None, bool]:
+        if header_value is None or not header_value.strip():
+            return header_value, False
+
+        policies = [p.strip() for p in header_value.split(",") if p.strip()]
+        if not policies:
+            return header_value, False
+
+        rewritten_policies: list[str] = []
+        any_use_nonce = False
+        for pol in policies:
+            rw, used_nonce = cls._rewrite_single_policy(pol, nonce=nonce)
+            rewritten_policies.append(rw)
+            if used_nonce:
+                any_use_nonce = True
+        return ", ".join(rewritten_policies), any_use_nonce
 
 
 _OPEN_HEAD_RE = re.compile(r"<head(?:\s[^>]*)?>", re.IGNORECASE)
@@ -371,15 +386,31 @@ def extract_ssr_blocks(html_text: str, *, base_url: str = "") -> list[HtmlBlockC
                 raw_spans.append((tag, start_pos, m.end()))
 
     article_count = sum(1 for tag, _, _ in raw_spans if tag == "article")
+    # Disjointness pass: drop <aside> wrappers that enclose <article> blocks,
+    # and drop nested <aside> inside an already-captured <article> card.
+    article_spans = [(s, e) for tag, s, e in raw_spans if tag == "article"]
+    filtered_spans: list[tuple[str, int, int]] = []
+    for tag, start, end in raw_spans:
+        if tag == "aside":
+            encloses_article = any(a_s >= start and a_e <= end for a_s, a_e in article_spans)
+            inside_article = any(a_s <= start and end <= a_e for a_s, a_e in article_spans)
+            if encloses_article or inside_article:
+                continue
+        filtered_spans.append((tag, start, end))
+
     candidates: list[HtmlBlockCandidate] = []
 
-    for idx, (tag, start, end) in enumerate(raw_spans):
+    for idx, (tag, start, end) in enumerate(filtered_spans):
         block_html = html_text[start:end]
         plain = _clean_html_text(block_html)
         if len(plain) < 8:
             continue
         if tag == "article" and (article_count <= 1 or len(plain) > 2500):
             continue
+        if tag == "aside":
+            low_block = block_html.lower()
+            if len(plain) > 2500 or "<nav" in low_block or 'role="navigation"' in low_block or "role='navigation'" in low_block:
+                continue
 
         href_m = _HREF_RE.search(block_html)
         raw_href = (href_m.group(1) or href_m.group(2) or href_m.group(3) or "").strip() if href_m else ""
@@ -424,4 +455,39 @@ def remove_html_spans(html_text: str, spans: list[tuple[int, int]]) -> str:
     out = html_text
     for s, e in reversed(merged):
         out = out[:s] + out[e:]
+    return out
+
+
+def replace_html_spans_with_blackout(
+    html_text: str,
+    replacements: list[tuple[int, int, str, str]],
+) -> str:
+    """Replaces blocked SSR (start, end, tag, category) spans in-place with solid black placeholders."""
+    if not replacements:
+        return html_text
+    ordered = sorted(replacements, key=lambda item: (item[0], item[1]))
+    disjoint: list[tuple[int, int, str, str]] = []
+    for s, e, tag, category in ordered:
+        if s < 0 or e <= s or e > len(html_text):
+            continue
+        if disjoint and s < disjoint[-1][1]:
+            prev_s, prev_e, prev_tag, prev_cat = disjoint[-1]
+            disjoint[-1] = (prev_s, max(prev_e, e), prev_tag, prev_cat or category)
+        else:
+            disjoint.append((s, e, tag, category))
+
+    out = html_text
+    for s, e, tag, category in reversed(disjoint):
+        safe_tag = tag.lower() if tag.lower() in {"article", "aside", "div", "li", "section"} else "div"
+        cat_clean = " ".join(str(category or "").split())[:48]
+        label = f"ZeroNoise · {cat_clean}" if cat_clean else "ZeroNoise · скрыто"
+        esc_cat = html.escape(cat_clean, quote=True)
+        esc_label = html.escape(label, quote=True)
+        esc_text = html.escape(label, quote=False)
+        placeholder = (
+            f'<{safe_tag} class="zn-ssr-blackout" data-zn-ssr-blackout="1" data-zn-ui="1"'
+            f' data-zn-category="{esc_cat}" aria-label="{esc_label}">'
+            f'<span class="zn-blackout-badge">{esc_text}</span></{safe_tag}>'
+        )
+        out = out[:s] + placeholder + out[e:]
     return out

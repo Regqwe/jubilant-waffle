@@ -74,10 +74,32 @@ class ModelRouter:
         return next(iter(self._llms.values()))
 
     def get_embedding(self, provider: str | None = None) -> EmbeddingModelPort:
-        key = (provider or "").strip() or self.active_provider()
-        if key in self._embeddings:
+        key = (provider or "").strip()
+        if key and key in self._embeddings:
             return self._embeddings[key]
+        # Prefer configured local ONNX embedder (0 cloud tokens, ~2-8ms) over cloud embeddings
+        for m in self._embeddings.values():
+            if getattr(m, "is_local", False) and m.is_configured():
+                return m
+        active = self.active_provider()
+        if active in self._embeddings:
+            return self._embeddings[active]
         return next(iter(self._embeddings.values()))
+
+    def embedding_is_local(self, provider: str | None = None) -> bool:
+        if not self._embeddings:
+            return False
+        emb = self.get_embedding(provider)
+        return bool(getattr(emb, "is_local", False)) and emb.is_configured()
+
+    def effective_embed_dim(self, fallback_dim: int, provider: str | None = None) -> int:
+        if not self._embeddings:
+            return int(fallback_dim)
+        emb = self.get_embedding(provider)
+        native = int(getattr(emb, "default_dim", 0) or 0)
+        if getattr(emb, "is_local", False) and emb.is_configured() and native > 0:
+            return native
+        return int(fallback_dim)
 
     def get_ocr(self, provider: str | None = None) -> OCRModelPort:
         key = (provider or "").strip()

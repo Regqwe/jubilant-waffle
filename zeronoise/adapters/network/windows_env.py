@@ -40,6 +40,208 @@ _vpn_cache_ts: float = 0.0
 _vpn_cache_items: list[dict[str, str]] = []
 _vpn_refreshing: bool = False
 
+_ext_cache_lock = threading.Lock()
+_ext_cache_ts: float = 0.0
+_ext_cache_items: list[dict[str, str]] = []
+
+_proxy_hosts_lock = threading.Lock()
+_proxy_hosts_ts: float = 0.0
+_proxy_hosts_items: list[str] = []
+
+_PAC_PROXY_RE = re.compile(
+    r"\b(?:PROXY|HTTPS|SOCKS|SOCKS4|SOCKS5)\s+(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9._-]+)(?::\d{1,5})?",
+    re.IGNORECASE,
+)
+
+
+def extract_proxy_hosts_from_pac_text(pac_text: str) -> list[str]:
+    """Extracts external proxy hostnames/IPs referenced inside a PAC script string."""
+    hosts: list[str] = []
+    seen: set[str] = set()
+    for match in _PAC_PROXY_RE.finditer(pac_text or ""):
+        host = match.group(1).strip().strip("[]").lower()
+        if not host or host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
+            continue
+        if host not in seen:
+            seen.add(host)
+            hosts.append(host)
+    return hosts
+
+
+def extract_proxy_hosts_from_pref_obj(pref: Any) -> list[str]:
+    """Extracts external proxy server hosts/IPs from a Chromium/Yandex proxy preference dict."""
+    if not isinstance(pref, dict):
+        return []
+    hosts: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_host: str) -> None:
+        h = (raw_host or "").strip().strip("[]").lower()
+        if "://" in h:
+            h = h.split("://", 1)[1]
+        h = h.split("/", 1)[0]
+        if ":" in h and h.count(":") == 1:
+            h = h.split(":", 1)[0]
+        if not h or h in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
+            return
+        if h not in seen:
+            seen.add(h)
+            hosts.append(h)
+
+    pac_url = str(pref.get("pac_url") or "").strip()
+    if pac_url.lower().startswith("data:"):
+        import base64
+        from urllib.parse import unquote
+
+        comma_idx = pac_url.find(",")
+        if comma_idx >= 0:
+            meta = pac_url[:comma_idx].lower()
+            payload = pac_url[comma_idx + 1 :]
+            try:
+                decoded = (
+                    base64.b64decode(payload).decode("utf-8", errors="ignore")
+                    if ";base64" in meta
+                    else unquote(payload)
+                )
+            except Exception:
+                decoded = ""
+            for h in extract_proxy_hosts_from_pac_text(decoded):
+                _add(h)
+    elif pac_url.lower().startswith(("http://", "https://")):
+        _add(pac_url)
+
+    pac_script = pref.get("pac_script")
+    if isinstance(pac_script, dict):
+        for h in extract_proxy_hosts_from_pac_text(str(pac_script.get("data") or "")):
+            _add(h)
+        if pac_script.get("url"):
+            _add(str(pac_script.get("url")))
+
+    server = pref.get("server")
+    if isinstance(server, str) and server.strip():
+        for chunk in server.split(";"):
+            val = chunk.split("=", 1)[-1].strip()
+            _add(val)
+
+    rules = pref.get("rules")
+    if isinstance(rules, dict):
+        for key in ("singleProxy", "proxyForHttp", "proxyForHttps", "proxyForFtp", "fallbackProxy"):
+            item = rules.get(key)
+            if isinstance(item, dict) and item.get("host"):
+                _add(str(item.get("host")))
+
+    return hosts
+
+
+def discover_browser_proxy_hosts(*, force: bool = False) -> list[str]:
+    """Discovers remote proxy hosts/IPs configured by browser extensions/PAC so transparent mode bypasses them."""
+    global _proxy_hosts_ts, _proxy_hosts_items
+    if sys.platform != "win32":
+        return []
+    now = time.monotonic()
+    with _proxy_hosts_lock:
+        if not force and _proxy_hosts_ts > 0.0 and (now - _proxy_hosts_ts) < 30.0:
+            return list(_proxy_hosts_items)
+
+    local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+    roots = (
+        local_app / "Yandex" / "YandexBrowser" / "User Data",
+        local_app / "Google" / "Chrome" / "User Data",
+        local_app / "Microsoft" / "Edge" / "User Data",
+        local_app / "BraveSoftware" / "Brave-Browser" / "User Data",
+    )
+    found: list[str] = []
+    seen: set[str] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for pref_name in ("Secure Preferences", "Preferences"):
+            for pref_file in list(root.glob(f"*/{pref_name}"))[:3]:
+                try:
+                    raw = pref_file.read_text(encoding="utf-8", errors="ignore")
+                    if '"proxy"' not in raw.lower():
+                        continue
+                    data = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                for h in extract_proxy_hosts_from_pref_obj(data.get("proxy")):
+                    if h not in seen:
+                        seen.add(h)
+                        found.append(h)
+                settings = (data.get("extensions") or {}).get("settings") or {}
+                if isinstance(settings, dict):
+                    for meta in settings.values():
+                        if not isinstance(meta, dict) or meta.get("state") == 0:
+                            continue
+                        prefs = meta.get("preferences")
+                        if isinstance(prefs, dict):
+                            for h in extract_proxy_hosts_from_pref_obj(prefs.get("proxy")):
+                                if h not in seen:
+                                    seen.add(h)
+                                    found.append(h)
+    with _proxy_hosts_lock:
+        _proxy_hosts_ts = now
+        _proxy_hosts_items = list(found)
+    return found
+
+
+def detect_browser_proxy_extensions(*, force: bool = False) -> list[dict[str, str]]:
+    """Detects installed Chromium/Yandex/Edge proxy extensions (e.g. SmartProxy/Browsec) that can override system proxy."""
+    global _ext_cache_ts, _ext_cache_items
+    if sys.platform != "win32":
+        return []
+    now = time.monotonic()
+    with _ext_cache_lock:
+        if not force and _ext_cache_ts > 0.0 and (now - _ext_cache_ts) < 60.0:
+            return [dict(x) for x in _ext_cache_items]
+
+    local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+    roots = (
+        ("YandexBrowser", local_app / "Yandex" / "YandexBrowser" / "User Data"),
+        ("Chrome", local_app / "Google" / "Chrome" / "User Data"),
+        ("Edge", local_app / "Microsoft" / "Edge" / "User Data"),
+        ("Brave", local_app / "BraveSoftware" / "Brave-Browser" / "User Data"),
+    )
+    found: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for browser_name, root in roots:
+        if not root.is_dir():
+            continue
+        for pref_name in ("Secure Preferences", "Preferences"):
+            for pref_file in list(root.glob(f"*/{pref_name}"))[:3]:
+                try:
+                    raw = pref_file.read_text(encoding="utf-8", errors="ignore")
+                    if '"proxy"' not in raw.lower():
+                        continue
+                    data = json.loads(raw)
+                except Exception:
+                    continue
+                settings = ((data.get("extensions") or {}).get("settings") or {}) if isinstance(data, dict) else {}
+                if not isinstance(settings, dict):
+                    continue
+                for ext_id, meta in settings.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    # state == 0 means explicitly disabled; None/1 means enabled or managed
+                    if meta.get("state") == 0:
+                        continue
+                    manifest = meta.get("manifest") if isinstance(meta.get("manifest"), dict) else {}
+                    perms = manifest.get("permissions") if isinstance(manifest.get("permissions"), list) else []
+                    has_proxy_perm = any(str(p).strip().lower() == "proxy" for p in perms)
+                    if not has_proxy_perm:
+                        continue
+                    ext_name = str(manifest.get("name") or ext_id).strip()[:64]
+                    key = (browser_name, ext_name.lower())
+                    if key not in seen:
+                        seen.add(key)
+                        found.append({"browser": browser_name, "name": ext_name})
+    with _ext_cache_lock:
+        _ext_cache_ts = now
+        _ext_cache_items = [dict(x) for x in found]
+    return found
+
 
 def parse_existing_upstream_proxy(
     proxy_enable: int | bool,
@@ -471,6 +673,133 @@ def is_windows_admin() -> bool:
         return False
 
 
+class _MIB_TCPROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [
+        ("dwState", wintypes.DWORD),
+        ("dwLocalAddr", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("dwRemoteAddr", wintypes.DWORD),
+        ("dwRemotePort", wintypes.DWORD),
+        ("dwOwningPid", wintypes.DWORD),
+    ]
+
+
+class _MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [
+        ("ucLocalAddr", ctypes.c_ubyte * 16),
+        ("dwLocalScopeId", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("ucRemoteAddr", ctypes.c_ubyte * 16),
+        ("dwRemoteScopeId", wintypes.DWORD),
+        ("dwRemotePort", wintypes.DWORD),
+        ("dwState", wintypes.DWORD),
+        ("dwOwningPid", wintypes.DWORD),
+    ]
+
+
+_PROC_NAME_CACHE: dict[int, tuple[str, float]] = {}
+_PROC_NAME_LOCK = threading.Lock()
+
+
+def _tcp_table_rows(af: int) -> list[tuple[int, int, int]]:
+    """Returns [(local_port, remote_port, owning_pid)] for all TCP sockets of address family af (read-only)."""
+    iphlp = ctypes.windll.iphlpapi
+    iphlp.GetExtendedTcpTable.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.BOOL,
+        wintypes.ULONG,
+        ctypes.c_int,
+        wintypes.ULONG,
+    ]
+    iphlp.GetExtendedTcpTable.restype = wintypes.DWORD
+    size = wintypes.DWORD(0)
+    # TCP_TABLE_OWNER_PID_ALL = 5
+    iphlp.GetExtendedTcpTable(None, ctypes.byref(size), False, af, 5, 0)
+    if size.value <= 0:
+        return []
+    for _ in range(3):
+        buf = ctypes.create_string_buffer(size.value + 4096)
+        size = wintypes.DWORD(len(buf))
+        rc = iphlp.GetExtendedTcpTable(buf, ctypes.byref(size), False, af, 5, 0)
+        if rc == 0:
+            break
+        if rc != 122:  # ERROR_INSUFFICIENT_BUFFER
+            return []
+    else:
+        return []
+    count = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD))[0]
+    row_t = _MIB_TCPROW_OWNER_PID if af == 2 else _MIB_TCP6ROW_OWNER_PID
+    # Row array starts after dwNumEntries, aligned to 4 bytes
+    arr = ctypes.cast(ctypes.addressof(buf) + 4, ctypes.POINTER(row_t))
+    out: list[tuple[int, int, int]] = []
+    for i in range(int(count)):
+        row = arr[i]
+        port = ((row.dwLocalPort & 0xFF) << 8) | ((row.dwLocalPort >> 8) & 0xFF)
+        rport = ((row.dwRemotePort & 0xFF) << 8) | ((row.dwRemotePort >> 8) & 0xFF)
+        out.append((port, rport, int(row.dwOwningPid)))
+    return out
+
+
+def find_local_tcp_client_pid(peer_host: str, peer_port: int, server_port: int = 0) -> int:
+    """Maps a loopback proxy client endpoint (peer_host:peer_port -> :server_port) to the owning PID (read-only)."""
+    if sys.platform != "win32" or not peer_port:
+        return 0
+    try:
+        host = peer_host or ""
+        af = 23 if ":" in host and not host.startswith("::ffff:") else 2
+        fams = (af, 2) if af == 23 else (af,)
+        for fam in fams:
+            for local_port, remote_port, pid in _tcp_table_rows(fam):
+                if local_port != int(peer_port) or pid <= 0:
+                    continue
+                if server_port and remote_port != int(server_port):
+                    continue
+                return pid
+    except Exception:
+        return 0
+    return 0
+
+
+def process_name_for_pid(pid: int) -> str:
+    """Returns the lowercase image name for pid via PROCESS_QUERY_LIMITED_INFORMATION (cached 60s)."""
+    if sys.platform != "win32" or pid <= 0:
+        return ""
+    now = time.monotonic()
+    with _PROC_NAME_LOCK:
+        hit = _PROC_NAME_CACHE.get(pid)
+        if hit is not None and (now - hit[1]) < 60.0:
+            return hit[0]
+    name = ""
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = k32.OpenProcess(0x1000, False, wintypes.DWORD(pid))
+        if handle:
+            try:
+                sz = wintypes.DWORD(1024)
+                buf = ctypes.create_unicode_buffer(1024)
+                if k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(sz)):
+                    name = os.path.basename(buf.value).lower()
+            finally:
+                k32.CloseHandle(handle)
+    except Exception:
+        name = ""
+    with _PROC_NAME_LOCK:
+        if len(_PROC_NAME_CACHE) > 2048:
+            _PROC_NAME_CACHE.clear()
+        _PROC_NAME_CACHE[pid] = (name, now)
+    return name
+
+
 def is_mitmproxy_inprocess_available() -> bool:
     return (
         importlib.util.find_spec("mitmproxy") is not None
@@ -478,9 +807,28 @@ def is_mitmproxy_inprocess_available() -> bool:
     )
 
 
-def launch_elevated_network_worker() -> dict[str, Any]:
+def is_local_redirector_available() -> bool:
+    """Checks whether mitmproxy_rs WinDivert transparent local redirector is usable on this host."""
+    if sys.platform != "win32" or not is_mitmproxy_inprocess_available():
+        return False
+    try:
+        import mitmproxy_rs
+        import mitmproxy_windows
+
+        if mitmproxy_rs.local.LocalRedirector.unavailable_reason() is not None:
+            return False
+        exe = mitmproxy_windows.executable_path()
+        return exe.exists() and (exe.parent / "WinDivert64.sys").exists()
+    except Exception:
+        return False
+
+
+def launch_elevated_network_worker(*, mode: str = "local") -> dict[str, Any]:
     """Launches the Level 3 WinDivert network worker with Windows UAC elevation."""
-    cmd = worker_command("--role", "net", prefer_console=True)
+    extra = ["--role", "net"]
+    if mode in ("local", "system_proxy"):
+        extra.extend(["--mode", mode])
+    cmd = worker_command(*extra, prefer_console=True)
     if sys.platform != "win32":
         return {"launched": False, "error": "Windows-only", "command": cmd}
     exe = cmd[0]

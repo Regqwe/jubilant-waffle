@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 
+from zeronoise.core.domain.timer import format_mmss
+
 
 _THEME_ACCENTS = {
     "focus": (103, 232, 249),        # frosted cyan
@@ -337,4 +339,152 @@ def render_mascot_bgra(
         _draw_aa_circle(buf, s, s * 0.80, s * 0.22, s * 0.095, (245.0, 158.0, 11.0), 0.98)
         _draw_aa_ring(buf, s, s * 0.80, s * 0.22, s * 0.095, 1.4, (255.0, 255.0, 255.0), 0.90)
 
+    return bytes(buf)
+
+
+_GLYPHS_5X7: dict[str, tuple[str, ...]] = {
+    "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
+    "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
+    "2": ("01110", "10001", "00001", "00110", "01000", "10000", "11111"),
+    "3": ("11110", "00001", "00001", "01110", "00001", "00001", "11110"),
+    "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
+    "5": ("11111", "10000", "10000", "11110", "00001", "00001", "11110"),
+    "6": ("01110", "10000", "10000", "11110", "10001", "10001", "01110"),
+    "7": ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
+    "8": ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
+    "9": ("01110", "10001", "10001", "01111", "00001", "00001", "01110"),
+    ":": ("00000", "00100", "00100", "00000", "00100", "00100", "00000"),
+    "F": ("11111", "10000", "10000", "11110", "10000", "10000", "10000"),
+    "B": ("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
+    "P": ("11110", "10001", "10001", "11110", "10000", "10000", "10000"),
+    "I": ("01110", "00100", "00100", "00100", "00100", "00100", "01110"),
+}
+
+
+def _draw_aa_arc(
+    buf: bytearray,
+    size: int,
+    cx: float,
+    cy: float,
+    radius: float,
+    thickness: float,
+    start_deg: float,
+    sweep_deg: float,
+    rgb: tuple[float, float, float],
+    alpha: float,
+) -> None:
+    if sweep_deg <= 0.5:
+        return
+    half_t = thickness * 0.5
+    x0 = max(0, int(math.floor(cx - radius - half_t - 1.5)))
+    x1 = min(size - 1, int(math.ceil(cx + radius + half_t + 1.5)))
+    y0 = max(0, int(math.floor(cy - radius - half_t - 1.5)))
+    y1 = min(size - 1, int(math.ceil(cy + radius + half_t + 1.5)))
+    sweep = min(360.0, max(0.0, float(sweep_deg)))
+    for y in range(y0, y1 + 1):
+        dy = (y + 0.5) - cy
+        for x in range(x0, x1 + 1):
+            dx = (x + 0.5) - cx
+            dist = math.hypot(dx, dy)
+            cov = max(0.0, min(1.0, half_t + 0.6 - abs(dist - radius)))
+            if cov <= 0.0:
+                continue
+            ang = math.degrees(math.atan2(dy, dx))
+            rel = (ang - start_deg) % 360.0
+            if rel <= sweep:
+                _blend_pixel(buf, size, size, x, y, rgb, alpha * cov)
+
+
+def _draw_pixel_text(
+    buf: bytearray,
+    size: int,
+    text: str,
+    center_x: float,
+    center_y: float,
+    scale: int,
+    rgb: tuple[float, float, float],
+    alpha: float,
+) -> None:
+    chars = [ch for ch in text if ch in _GLYPHS_5X7]
+    if not chars:
+        return
+    sc = max(1, int(scale))
+    glyph_w = 5 * sc
+    glyph_h = 7 * sc
+    gap = sc
+    total_w = sum((2 * sc if ch == ":" else glyph_w) for ch in chars) + gap * (len(chars) - 1)
+    cur_x = int(round(center_x - total_w * 0.5))
+    top_y = int(round(center_y - glyph_h * 0.5))
+    for ch in chars:
+        rows = _GLYPHS_5X7[ch]
+        is_colon = ch == ":"
+        col_start = 1 if is_colon else 0
+        col_end = 3 if is_colon else 5
+        for ry, row in enumerate(rows):
+            for rx in range(col_start, col_end):
+                if row[rx] == "1":
+                    px_base = cur_x + (rx - col_start) * sc
+                    py_base = top_y + ry * sc
+                    for sy in range(sc):
+                        for sx in range(sc):
+                            _blend_pixel(buf, size, size, px_base + sx, py_base + sy, rgb, alpha)
+        cur_x += (2 * sc if is_colon else glyph_w) + gap
+
+
+def render_timer_widget_bgra(
+    size: int = 84,
+    *,
+    phase: str = "idle",
+    remaining_sec: int = 1500,
+    progress: float = 0.0,
+    paused: bool = False,
+    hovered: bool = False,
+    collapsed: bool = False,
+) -> bytes:
+    """Renders the floating Liquid Glass Focus/Break Timer widget in premultiplied BGRA."""
+    s = max(16, int(size))
+    buf = bytearray(s * s * 4)
+    cx = s * 0.5
+    cy = s * 0.5
+
+    if paused:
+        rim_rgb = (251.0, 191.0, 36.0)
+        text_rgb = (254.0, 240.0, 138.0)
+    elif phase == "break":
+        rim_rgb = (52.0, 211.0, 153.0)
+        text_rgb = (167.0, 243.0, 208.0)
+    elif phase == "focus":
+        rim_rgb = (56.0, 189.0, 248.0)
+        text_rgb = (224.0, 242.0, 254.0)
+    else:
+        rim_rgb = (148.0, 163.0, 184.0)
+        text_rgb = (226.0, 232.0, 240.0)
+
+    frac = max(0.0, min(1.0, float(progress)))
+    if collapsed:
+        rad = s * 0.38
+        _draw_aa_circle(buf, s, cx, cy, rad, (15.0, 23.0, 42.0), 0.84)
+        _draw_aa_ring(buf, s, cx, cy, rad, 2.0, (71.0, 85.0, 105.0), 0.55)
+        sweep = 360.0 * (1.0 - frac) if phase != "idle" else 360.0
+        _draw_aa_arc(buf, s, cx, cy, rad, 2.4, -90.0, max(12.0, sweep), rim_rgb, 0.96 if hovered else 0.85)
+        return bytes(buf)
+
+    body_r = s * 0.42
+    base_alpha = 0.92 if hovered else 0.84
+    _draw_aa_circle(buf, s, cx, cy, body_r + s * 0.05, rim_rgb, 0.22 if hovered else 0.14)
+    _draw_aa_circle(buf, s, cx, cy, body_r, (12.0, 22.0, 42.0), base_alpha)
+    _draw_aa_ring(buf, s, cx, cy, body_r - 2.0, 3.2, (51.0, 65.0, 85.0), 0.55)
+
+    # Progress arc (shows remaining time fraction clockwise from 12 o'clock)
+    rem_frac = (1.0 - frac) if phase != "idle" else 1.0
+    _draw_aa_arc(buf, s, cx, cy, body_r - 2.0, 3.6, -90.0, max(8.0, 360.0 * rem_frac), rim_rgb, 0.95)
+    _draw_aa_ring(buf, s, cx, cy, body_r, 1.2, (240.0, 249.0, 255.0), 0.38)
+
+    label = format_mmss(remaining_sec)
+    text_scale = 2 if s >= 76 else 1
+    _draw_pixel_text(buf, s, label, cx, cy - s * 0.02, text_scale, text_rgb, 0.98)
+
+    # Bottom phase indicator glyph ("F" / "B" / "P" / "I")
+    tag_char = "P" if paused else ("B" if phase == "break" else ("F" if phase == "focus" else "I"))
+    _draw_pixel_text(buf, s, tag_char, cx, cy + body_r * 0.56, 1, rim_rgb, 0.92)
     return bytes(buf)

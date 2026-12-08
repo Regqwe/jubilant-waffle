@@ -269,6 +269,7 @@ def test_windows_uia_whitelist_forbidden_guard_and_native_primitives(monkeypatch
         raise AssertionError("UIA must never run on FORBIDDEN_UIA_PROCESSES")
 
     monkeypatch.setattr(UiaComReader, "read_visible_messages_in_rect", staticmethod(_forbid_uia))
+    monkeypatch.setattr(UiaComReader, "read_visible_messages_in_rects", staticmethod(_forbid_uia))
     monkeypatch.setattr(
         censor_overlay,
         "get_foreground_window_info",
@@ -312,3 +313,397 @@ def test_windows_uia_whitelist_forbidden_guard_and_native_primitives(monkeypatch
             USER32.DestroyWindow(hwnd)
 
         assert UiaComReader.check_available() is True
+
+
+def test_uia_tight_selection_drops_containers_offscreen_and_clips_to_viewport() -> None:
+    # Simulate a Telegram chat feed (clip_rect: x=300..900, y=60..860)
+    clip = (300, 60, 600, 800)
+    nodes = [
+        {"id": 0, "parent_id": None, "text": "Telegram", "control_type_id": 50032, "bbox": (0, 0, 900, 900), "is_offscreen": False, "depth": 0},
+        # Giant feed Pane + Group wrappers (must NEVER be emitted over innocent messages)
+        {"id": 1, "parent_id": 0, "text": "", "control_type_id": 50033, "bbox": (300, 60, 600, 800), "is_offscreen": False, "depth": 1},
+        {"id": 2, "parent_id": 1, "text": "", "control_type_id": 50026, "bbox": (305, 65, 590, 780), "is_offscreen": False, "depth": 2},
+        # Cohesive ListItem message bubble (title + time): must emit ONE card at (320, 100, 340, 64), NOT inner duplicates
+        {"id": 3, "parent_id": 2, "text": "", "control_type_id": 50007, "bbox": (320, 100, 340, 64), "is_offscreen": False, "depth": 3},
+        {"id": 4, "parent_id": 3, "text": "Шок реклама казино", "control_type_id": 50020, "bbox": (328, 106, 260, 34), "is_offscreen": False, "depth": 4},
+        {"id": 5, "parent_id": 3, "text": "12:34", "control_type_id": 50020, "bbox": (615, 144, 38, 14), "is_offscreen": False, "depth": 4},
+        # Wide empty-margin ListItem wrapping a single small Text bubble (<55% area) -> must prefer tighter inner Text!
+        {"id": 6, "parent_id": 2, "text": "", "control_type_id": 50007, "bbox": (310, 200, 580, 90), "is_offscreen": False, "depth": 3},
+        {"id": 7, "parent_id": 6, "text": "Промокод 50% сегодня", "control_type_id": 50020, "bbox": (322, 212, 180, 28), "is_offscreen": False, "depth": 4},
+        # Partially scrolled message extending below clip bottom (860) -> must clip height from 70 to 40
+        {"id": 8, "parent_id": 2, "text": "Срочный кликбейт", "control_type_id": 50020, "bbox": (320, 820, 220, 70), "is_offscreen": False, "depth": 3},
+        # Offscreen virtualized message -> must be dropped
+        {"id": 9, "parent_id": 2, "text": "Скрытое за экраном", "control_type_id": 50007, "bbox": (320, 300, 300, 50), "is_offscreen": True, "depth": 3},
+    ]
+
+    items = UiaComReader.select_tight_visible_items(nodes, clip)
+    assert len(items) == 3
+
+    by_text = {it["text"]: it for it in items}
+    # 1. Cohesive ListItem message bubble (single card, no stacked Text child)
+    m1 = next(v for k, v in by_text.items() if "Шок реклама казино" in k)
+    assert (m1["x"], m1["y"], m1["w"], m1["h"]) == (320, 100, 340, 64)
+
+    # 2. Wide empty-margin ListItem collapsed to tight inner Text bubble
+    m2 = by_text["Промокод 50% сегодня"]
+    assert (m2["x"], m2["y"], m2["w"], m2["h"]) == (322, 212, 180, 28)
+
+    # 3. Bottom-edge item tightly clipped to clip_rect bottom (860 -> h=40)
+    m3 = by_text["Срочный кликбейт"]
+    assert (m3["x"], m3["y"], m3["w"], m3["h"]) == (320, 820, 220, 40)
+
+
+def test_overlay_exact_fit_and_instant_disappear_on_scroll_switch_close(monkeypatch) -> None:
+    from zeronoise.adapters.windows.win32_common import (
+        EVENT_OBJECT_DESTROY,
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_MINIMIZESTART,
+        WM_MOUSEWHEEL,
+    )
+    from zeronoise.core.domain.models import ActiveWindowContext, BBox
+
+    tg_win = ActiveWindowContext(
+        hwnd=5001,
+        pid=900,
+        process_name="Telegram.exe",
+        title="Telegram",
+        bbox=BBox(x=100, y=50, w=900, h=800),
+    )
+    state = {"fg": tg_win, "visible": True, "items": [{"text": "Купи крипто-курс", "x": 450, "y": 210, "w": 240, "h": 42}]}
+    scan_calls = {"count": 0, "bump_mid_scan": False}
+
+    renderer = LightCensorOverlayRenderer()
+    renderer._blocked_keywords = ["крипто-курс"]
+    renderer._active_hwnd = 5001
+
+    monkeypatch.setattr(censor_overlay, "get_foreground_window_info", lambda: state["fg"])
+    monkeypatch.setattr(censor_overlay, "get_foreground_hwnd", lambda: state["fg"].hwnd if state["fg"] else 0)
+    monkeypatch.setattr(censor_overlay, "is_window_visible_and_not_minimized", lambda h: state["visible"] and h == 5001)
+
+    def _fake_read_rects(hwnd, target_rects):
+        scan_calls["count"] += 1
+        if scan_calls["bump_mid_scan"]:
+            # Simulate mouse wheel scroll arriving WHILE UIA COM scan is in flight
+            renderer._on_mouse_input(WM_MOUSEWHEEL)
+        return {rid: (list(state["items"]) if rid == "tg_feed" else []) for rid in target_rects}
+
+    monkeypatch.setattr(UiaComReader, "read_visible_messages_in_rects", staticmethod(_fake_read_rects))
+
+    # 1. Single-pass scan creates exact-fit card at (450, 210, 240, 42)
+    assert renderer._scan_messages_once() is True
+    assert scan_calls["count"] == 1
+    assert len(renderer._message_masks) == 1
+    mask = next(iter(renderer._message_masks.values()))
+    assert (mask["x"], mask["y"], mask["w"], mask["h"]) == (450, 210, 240, 42)
+    first_oid = mask["id"]
+
+    # 2. Wheel scroll clears masks IMMEDIATELY (<1 ms, zero ghosting)
+    renderer._on_mouse_input(WM_MOUSEWHEEL)
+    assert renderer._message_masks == {}
+    assert renderer._dirty.is_set() is True
+
+    # 3. Anti-ghosting epoch guard discards stale rects if scroll occurred mid-scan
+    scan_calls["bump_mid_scan"] = True
+    renderer._scan_messages_once()
+    assert renderer._message_masks == {}
+    scan_calls["bump_mid_scan"] = False
+
+    # 4. Re-scan after scroll finishes places card at exact new coordinates with STABLE content-keyed ID
+    state["items"] = [{"text": "Купи крипто-курс", "x": 450, "y": 130, "w": 240, "h": 42}]
+    renderer._scan_messages_once()
+    assert len(renderer._message_masks) == 1
+    moved = next(iter(renderer._message_masks.values()))
+    assert moved["id"] == first_oid
+    assert (moved["x"], moved["y"], moved["w"], moved["h"]) == (450, 130, 240, 42)
+
+    # 5. Single transient empty UIA snapshot keeps mask visible on stationary window (0 flicker);
+    #    2nd consecutive empty scan confirms disappearance and drops the mask cleanly.
+    state["items"] = []
+    renderer._scan_messages_once()
+    assert len(renderer._message_masks) == 1
+    renderer._scan_messages_once()
+    assert renderer._message_masks == {}
+
+    # 6. Restore card, then switch foreground window -> clears IMMEDIATELY on EVENT_SYSTEM_FOREGROUND
+    state["items"] = [{"text": "Купи крипто-курс", "x": 450, "y": 130, "w": 240, "h": 42}]
+    renderer._scan_messages_once()
+    assert len(renderer._message_masks) == 1
+    renderer._on_win_event(EVENT_SYSTEM_FOREGROUND, 9999)
+    assert renderer._message_masks == {}
+
+    # 7. Minimize or Destroy clears masks AND target_hwnd SceneHub objects immediately
+    renderer._active_hwnd = 5001
+    renderer._objects["win_5001"] = {"id": "win_5001", "target_hwnd": 5001, "x": 100, "y": 50, "w": 500, "h": 500}
+    renderer._scan_messages_once()
+    renderer._on_win_event(EVENT_SYSTEM_MINIMIZESTART, 5001)
+    assert renderer._message_masks == {}
+    renderer._on_win_event(EVENT_OBJECT_DESTROY, 5001)
+    assert "win_5001" not in renderer._objects
+
+    # 8. Foreground becoming None clears any lingering masks cleanly
+    renderer._message_masks["stale"] = {"id": "stale", "target_hwnd": 5001, "x": 1, "y": 1, "w": 50, "h": 20}
+    state["fg"] = None
+    assert renderer._scan_messages_once() is False
+    assert renderer._message_masks == {}
+
+
+def test_overlay_flicker_guards_events_hysteresis_rebind_and_scroll(monkeypatch) -> None:
+    import time
+    from zeronoise.adapters.windows.win32_common import (
+        CHILDID_SELF,
+        EVENT_OBJECT_DESTROY,
+        EVENT_OBJECT_HIDE,
+        EVENT_OBJECT_LOCATIONCHANGE,
+        EVENT_SYSTEM_SCROLLINGSTART,
+        OBJID_CARET,
+        OBJID_CURSOR,
+        OBJID_WINDOW,
+        WM_MOUSEWHEEL,
+    )
+    from zeronoise.core.domain.models import ActiveWindowContext, BBox
+
+    # 1. Child EVENT_OBJECT_HIDE / EVENT_OBJECT_DESTROY & cursor/caret LOCATIONCHANGE must NEVER drop active masks
+    renderer = LightCensorOverlayRenderer()
+    renderer._filter_mode = "focus"
+    renderer._censorship_mode = "strict_hide"
+    renderer._active_hwnd = 7001
+    renderer._blocked_url_patterns = ["/shorts/"]
+    renderer._blocked_keywords = ["brainrot"]
+    renderer._objects["win_7001"] = {"id": "win_7001", "target_hwnd": 7001, "x": 10, "y": 10, "w": 400, "h": 300}
+    renderer._message_masks["bcard_keep"] = {
+        "id": "bcard_keep",
+        "target_hwnd": 7001,
+        "x": 120,
+        "y": 240,
+        "w": 320,
+        "h": 240,
+        "title": "Скрыто ZeroNoise",
+        "badge_label": "Скрыто",
+        "color": "#0e1a30",
+        "accent": "#38bdf8",
+        "click_through": True,
+    }
+    epoch_before = renderer._scroll_epoch
+    renderer._on_win_event(EVENT_OBJECT_HIDE, 7001, OBJID_CARET, 0)
+    renderer._on_win_event(EVENT_OBJECT_DESTROY, 7001, -1042, 0)
+    renderer._on_win_event(EVENT_OBJECT_HIDE, 7001, OBJID_WINDOW, 3)
+    renderer._on_win_event(EVENT_OBJECT_LOCATIONCHANGE, 7001, OBJID_CURSOR, 0)
+    assert renderer._scroll_epoch == epoch_before
+    assert "bcard_keep" in renderer._message_masks
+    assert "win_7001" in renderer._objects
+
+    # Real top-level HIDE (window invisible) & DESTROY (OBJID_WINDOW, CHILDID_SELF) DO clear immediately
+    monkeypatch.setattr(censor_overlay, "is_window_visible_and_not_minimized", lambda h: False)
+    monkeypatch.setattr(censor_overlay, "is_window_alive", lambda h: False)
+    renderer._on_win_event(EVENT_OBJECT_HIDE, 7001, OBJID_WINDOW, CHILDID_SELF)
+    assert renderer._message_masks == {}
+    assert renderer._scroll_epoch > epoch_before
+    renderer._on_win_event(EVENT_OBJECT_DESTROY, 7001, OBJID_WINDOW, CHILDID_SELF)
+    assert "win_7001" not in renderer._objects
+
+    # 2. URL hysteresis keeps browser_url_block across up to 3 transient empty UIA reads on unchanged (hwnd, title),
+    #    drops IMMEDIATELY on allowed URL OR title change, and stays intact across mouse wheel / scroll events.
+    state = {
+        "hwnd": 8001,
+        "title": "YouTube Shorts — Яндекс Браузер",
+        "url": "https://www.youtube.com/shorts/abc123",
+        "cards": [],
+        "meta": {},
+    }
+    monkeypatch.setattr(
+        censor_overlay,
+        "get_foreground_window_info",
+        lambda: ActiveWindowContext(
+            hwnd=state["hwnd"],
+            pid=4444,
+            process_name="browser.exe",
+            title=state["title"],
+            bbox=BBox(x=0, y=0, w=1600, h=1000),
+        ),
+    )
+    monkeypatch.setattr(censor_overlay, "get_foreground_hwnd", lambda: state["hwnd"])
+    monkeypatch.setattr(censor_overlay, "is_window_visible_and_not_minimized", lambda _h: True)
+    monkeypatch.setattr(censor_overlay, "is_transient_owned_popup", lambda _f, _t: False)
+    monkeypatch.setattr(UiaComReader, "read_browser_address_url", classmethod(lambda cls, h, b: state["url"]))
+    monkeypatch.setattr(
+        UiaComReader,
+        "probe_browser_visible_cards",
+        classmethod(lambda cls, h, rect: list(state["cards"])),
+    )
+    monkeypatch.setattr(
+        UiaComReader,
+        "get_last_browser_probe_meta",
+        classmethod(lambda cls, h=None, **kw: dict(state["meta"], ts=time.monotonic()) if state["meta"] else {}),
+    )
+
+    assert renderer._scan_messages_once() is True
+    assert "browser_url_block" in renderer._message_masks
+
+    # Scroll events (wheel + UIA scroll start) must clear card masks but KEEP viewport-pinned browser_url_block
+    renderer._message_masks["bcard_extra"] = {
+        "id": "bcard_extra",
+        "target_hwnd": 8001,
+        "x": 50,
+        "y": 200,
+        "w": 200,
+        "h": 200,
+    }
+    renderer._on_mouse_input(WM_MOUSEWHEEL)
+    assert "browser_url_block" in renderer._message_masks
+    assert "bcard_extra" not in renderer._message_masks
+    renderer._on_win_event(EVENT_SYSTEM_SCROLLINGSTART, 8001, OBJID_WINDOW, CHILDID_SELF)
+    assert "browser_url_block" in renderer._message_masks
+
+    # 3 transient empty URL reads on stationary (hwnd, title) preserve browser_url_block
+    renderer._last_scroll_ts = 0.0
+    state["url"] = ""
+    for _ in range(3):
+        renderer._last_browser_scan_ts = 0.0
+        assert renderer._scan_messages_once() is True
+        assert "browser_url_block" in renderer._message_masks
+
+    # 4th consecutive empty read drops it cleanly
+    renderer._last_browser_scan_ts = 0.0
+    assert renderer._scan_messages_once() is True
+    assert "browser_url_block" not in renderer._message_masks
+
+    # Re-confirm URL mask, then verify confirmed allowed URL drops it on 1st scan (0 delay)
+    state["url"] = "https://www.youtube.com/shorts/xyz789"
+    renderer._last_browser_scan_ts = 0.0
+    assert renderer._scan_messages_once() is True
+    assert "browser_url_block" in renderer._message_masks
+
+    state["url"] = "https://www.youtube.com/watch?v=clean"
+    renderer._last_browser_scan_ts = 0.0
+    assert renderer._scan_messages_once() is True
+    assert "browser_url_block" not in renderer._message_masks
+
+    # 3. Card stabilization (IoU >= 0.72 oid reuse, <= 4px jitter damping, self-mask occlusion preservation,
+    #    and immediate drop when card content becomes ALLOW)
+    state["url"] = "https://www.youtube.com/"
+    state["title"] = "YouTube — Главная — Яндекс Браузер"
+    state["cards"] = [
+        {"text": "Brainrot Shorts compilation 2026", "control_type": "Group", "x": 100, "y": 220, "w": 340, "h": 260}
+    ]
+    renderer._last_browser_scan_ts = 0.0
+    assert renderer._scan_messages_once() is True
+    card_oids = [k for k in renderer._message_masks if k.startswith("bcard_")]
+    assert len(card_oids) == 1
+    orig_card_oid = card_oids[0]
+
+    # Slightly altered text (changes sha256 hash) + 3px box jitter -> MUST keep exact oid and coordinates!
+    state["cards"] = [
+        {"text": "Brainrot Shorts compilation 2026 Channel X 1.2M views", "control_type": "Group", "x": 103, "y": 222, "w": 338, "h": 258}
+    ]
+    renderer._last_browser_scan_ts = 0.0
+    assert renderer._scan_messages_once() is True
+    assert list(renderer._message_masks.keys()) == [orig_card_oid]
+    c_mask = renderer._message_masks[orig_card_oid]
+    assert (c_mask["x"], c_mask["y"], c_mask["w"], c_mask["h"]) == (100, 220, 340, 260)
+
+    # Self-mask probe occlusion (probe returns [] with occluded point inside card mask) -> stays 5/5 scans!
+    state["cards"] = []
+    state["meta"] = {"occluded_points": [(250, 330)], "budget_exhausted": False, "error": False}
+    for _ in range(5):
+        renderer._last_browser_scan_ts = 0.0
+        assert renderer._scan_messages_once() is True
+        assert list(renderer._message_masks.keys()) == [orig_card_oid]
+
+    # Replacing card at same rect with ALLOW item drops mask on 1st scan (0 delay)
+    state["meta"] = {}
+    state["cards"] = [
+        {"text": "Systems programming C++ lecture clean educational", "control_type": "Group", "x": 100, "y": 220, "w": 340, "h": 260}
+    ]
+    renderer._last_browser_scan_ts = 0.0
+    assert renderer._scan_messages_once() is True
+    assert renderer._message_masks == {}
+
+    # 4. _sync_windows HWND rebinding, create-before-destroy ordering, and 0 redundant ShowWindow/UpdateLayeredWindow
+    class _SyncFakeU32:
+        def __init__(self) -> None:
+            self.ops: list[tuple[str, int, int]] = []
+
+        def ShowWindow(self, hwnd, cmd) -> bool:
+            self.ops.append(("show", int(hwnd.value or 0), int(cmd)))
+            return True
+
+        def DestroyWindow(self, hwnd) -> bool:
+            self.ops.append(("destroy", int(hwnd.value or 0), 0))
+            return True
+
+    fake_u32 = _SyncFakeU32()
+    sync_renderer = LightCensorOverlayRenderer()
+    next_h = [9000]
+
+    def _fake_create(obj):
+        next_h[0] += 1
+        h = next_h[0]
+        fake_u32.ops.append(("create", h, int(obj.get("target_hwnd") or 0)))
+        sync_renderer._own_hwnds.add(h)
+        return h
+
+    monkeypatch.setattr(censor_overlay, "USER32", fake_u32)
+    monkeypatch.setattr(censor_overlay, "update_layered_window_bgra", lambda h, x, y, w, hh, _b: fake_u32.ops.append(("ulw", h, x)) or True)
+    monkeypatch.setattr(censor_overlay, "move_window_noactivate", lambda h, x, y, show=True: fake_u32.ops.append(("move", h, int(show))) or True)
+    monkeypatch.setattr(censor_overlay, "get_foreground_hwnd", lambda: 8001)
+    monkeypatch.setattr(censor_overlay, "get_window_rect", lambda _h: BBox(0, 0, 1600, 1000))
+    monkeypatch.setattr(sync_renderer, "_create_mask_hwnd", _fake_create)
+
+    sync_renderer._message_masks = {
+        "bcard_old": {
+            "id": "bcard_old",
+            "target_hwnd": 8001,
+            "x": 100,
+            "y": 220,
+            "w": 340,
+            "h": 260,
+            "badge_label": "Blocked",
+            "color": "#0e1a30",
+            "accent": "#38bdf8",
+            "click_through": True,
+        }
+    }
+    sync_renderer._sync_windows()
+    hwnd_1 = sync_renderer._hwnds["bcard_old"]
+    assert fake_u32.ops == [("create", hwnd_1, 8001), ("ulw", hwnd_1, 100), ("show", hwnd_1, 4)]
+
+    # Re-sync with renamed oid at overlapping rect (IoU >= 0.60) -> MUST reuse hwnd_1 (0 create, 0 destroy, 0 ShowWindow!)
+    fake_u32.ops.clear()
+    sync_renderer._message_masks = {
+        "bcard_renamed": {
+            "id": "bcard_renamed",
+            "target_hwnd": 8001,
+            "x": 102,
+            "y": 222,
+            "w": 340,
+            "h": 260,
+            "badge_label": "Blocked",
+            "color": "#0e1a30",
+            "accent": "#38bdf8",
+            "click_through": True,
+        }
+    }
+    sync_renderer._sync_windows()
+    assert sync_renderer._hwnds == {"bcard_renamed": hwnd_1}
+    assert all(op[0] not in ("create", "destroy", "show", "ulw") for op in fake_u32.ops)
+    assert fake_u32.ops == [("move", hwnd_1, 0)]
+
+    # Replace with completely non-overlapping mask -> create/paint new HWND BEFORE destroying old HWND
+    fake_u32.ops.clear()
+    sync_renderer._message_masks = {
+        "bcard_far": {
+            "id": "bcard_far",
+            "target_hwnd": 8001,
+            "x": 900,
+            "y": 500,
+            "w": 340,
+            "h": 260,
+            "badge_label": "Blocked Far",
+            "color": "#0e1a30",
+            "accent": "#38bdf8",
+            "click_through": True,
+        }
+    }
+    sync_renderer._sync_windows()
+    op_names = [op[0] for op in fake_u32.ops]
+    assert op_names == ["create", "ulw", "show", "destroy"]

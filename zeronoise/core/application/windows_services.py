@@ -78,8 +78,13 @@ class EffectivePolicyStore:
                 "hard_block_domain": [],
                 "blocked_domain": [],
                 "allowed_domain": [],
+                "allowed_url_pattern": [],
+                "allowed_app": [],
                 "blocked_url_pattern": [],
                 "blocked_keyword": [],
+                "blocked_app": [],
+                "blocked_title_regex": [],
+                "blocked_channel": [],
             }
             for rule in dynamic:
                 if rule.kind in by_kind:
@@ -94,11 +99,26 @@ class EffectivePolicyStore:
             policy.domains.allowed_domains = merge_unique(
                 policy.domains.allowed_domains, by_kind["allowed_domain"]
             )
+            policy.domains.allowed_url_patterns = merge_unique(
+                policy.domains.allowed_url_patterns, by_kind["allowed_url_pattern"]
+            )
+            policy.domains.allowed_apps = merge_unique(
+                policy.domains.allowed_apps, by_kind["allowed_app"]
+            )
             policy.domains.blocked_url_patterns = merge_unique(
                 policy.domains.blocked_url_patterns, by_kind["blocked_url_pattern"]
             )
             policy.domains.blocked_keywords = merge_unique(
                 policy.domains.blocked_keywords, by_kind["blocked_keyword"]
+            )
+            policy.domains.blocked_apps = merge_unique(
+                policy.domains.blocked_apps, by_kind["blocked_app"]
+            )
+            policy.domains.blocked_title_regexes = merge_unique(
+                policy.domains.blocked_title_regexes, by_kind["blocked_title_regex"]
+            )
+            policy.domains.blocked_channels = merge_unique(
+                policy.domains.blocked_channels, by_kind["blocked_channel"]
             )
 
         if revs is not None:

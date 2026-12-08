@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 from ctypes import wintypes
+import inspect
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -25,26 +26,63 @@ from zeronoise.core.domain.models import ActiveWindowContext, BBox
 # Win32 Constants
 WS_POPUP = 0x80000000
 WS_VISIBLE = 0x10000000
+WS_CAPTION = 0x00C00000
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
+GW_OWNER = 4
+GWL_STYLE = -16
+OBJID_WINDOW = 0
+OBJID_CARET = -8
+OBJID_CURSOR = -9
+CHILDID_SELF = 0
 
+WM_NULL = 0x0000
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
+WM_QUERYENDSESSION = 0x0011
 WM_QUIT = 0x0012
+WM_ENDSESSION = 0x0016
 WM_SETCURSOR = 0x0020
+WM_SETICON = 0x0080
 WM_NCHITTEST = 0x0084
 WM_KEYDOWN = 0x0100
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONDOWN = 0x0204
 WM_RBUTTONUP = 0x0205
+WM_MBUTTONUP = 0x0208
 WM_MOUSEWHEEL = 0x020A
 WM_MOUSELEAVE = 0x02A3
 WM_HOTKEY = 0x0312
+WM_CONTEXTMENU = 0x007B
+
+ICON_SMALL = 0
+ICON_BIG = 1
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x0010
+LR_DEFAULTSIZE = 0x0040
+
+NIM_ADD = 0x00000000
+NIM_MODIFY = 0x00000001
+NIM_DELETE = 0x00000002
+NIF_MESSAGE = 0x00000001
+NIF_ICON = 0x00000002
+NIF_TIP = 0x00000004
+NIF_INFO = 0x00000010
+NIIF_INFO = 0x00000001
+
+MF_STRING = 0x00000000
+MF_CHECKED = 0x00000008
+MF_SEPARATOR = 0x00000800
+TPM_LEFTALIGN = 0x0000
+TPM_BOTTOMALIGN = 0x0020
+TPM_RIGHTBUTTON = 0x0002
+TPM_RETURNCMD = 0x0100
 VK_MENU = 0x12
 VK_ESCAPE = 0x1B
 WH_MOUSE_LL = 14
@@ -70,7 +108,15 @@ SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+SWP_HIDEWINDOW = 0x0080
 HWND_TOPMOST = -1
+
+WM_APP = 0x8000
+WH_MOUSE_LL = 14
+WM_LBUTTONUP = 0x0202
+WM_MOUSEWHEEL = 0x020A
+WM_MOUSEHWHEEL = 0x020E
 
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 SPI_GETWORKAREA = 0x0030
@@ -81,16 +127,24 @@ SM_CYVIRTUALSCREEN = 79
 ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00
 AC_SRC_ALPHA = 0x01
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 
 EVENT_SYSTEM_FOREGROUND = 0x0003
+EVENT_SYSTEM_MOVESIZESTART = 0x000A
+EVENT_SYSTEM_MOVESIZEEND = 0x000B
+EVENT_SYSTEM_SCROLLINGSTART = 0x0012
 EVENT_SYSTEM_SCROLLINGEND = 0x0013
 EVENT_SYSTEM_MINIMIZESTART = 0x0016
 EVENT_SYSTEM_MINIMIZEEND = 0x0017
 EVENT_OBJECT_DESTROY = 0x8001
+EVENT_OBJECT_SHOW = 0x8002
+EVENT_OBJECT_HIDE = 0x8003
+EVENT_OBJECT_REORDER = 0x8004
 EVENT_OBJECT_LOCATIONCHANGE = 0x800B
 EVENT_OBJECT_NAMECHANGE = 0x800C
+EVENT_OBJECT_VALUECHANGE = 0x800E
 WINEVENT_OUTOFCONTEXT = 0x0000
 WINEVENT_SKIPOWNPROCESS = 0x0002
 
@@ -203,6 +257,35 @@ class TRACKMOUSEEVENT(ctypes.Structure):
     ]
 
 
+class _TRAY_GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HANDLE),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uTimeoutOrVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", _TRAY_GUID),
+        ("hBalloonIcon", wintypes.HANDLE),
+    ]
+
+
 def _setup_win32():
     if sys.platform != "win32":
         return None, None, None, None
@@ -299,10 +382,16 @@ def _setup_win32():
     u32.GetForegroundWindow.restype = wintypes.HWND
     u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     u32.GetWindowRect.restype = wintypes.BOOL
+    u32.IsWindow.argtypes = [wintypes.HWND]
+    u32.IsWindow.restype = wintypes.BOOL
     u32.IsWindowVisible.argtypes = [wintypes.HWND]
     u32.IsWindowVisible.restype = wintypes.BOOL
     u32.IsIconic.argtypes = [wintypes.HWND]
     u32.IsIconic.restype = wintypes.BOOL
+    u32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    u32.GetWindow.restype = wintypes.HWND
+    u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.GetWindowLongW.restype = wintypes.LONG
     u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
     u32.GetWindowTextLengthW.restype = ctypes.c_int
     u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -331,6 +420,10 @@ def _setup_win32():
     u32.DispatchMessageW.restype = LRESULT
     u32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     u32.PostThreadMessageW.restype = wintypes.BOOL
+    u32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+    u32.SetTimer.restype = ctypes.c_size_t
+    u32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+    u32.KillTimer.restype = wintypes.BOOL
     u32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
     u32.RegisterHotKey.restype = wintypes.BOOL
     u32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -345,6 +438,10 @@ def _setup_win32():
     u32.ReleaseCapture.restype = wintypes.BOOL
     u32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
     u32.GetCursorPos.restype = wintypes.BOOL
+    u32.WindowFromPoint.argtypes = [POINT]
+    u32.WindowFromPoint.restype = wintypes.HWND
+    u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    u32.GetAncestor.restype = wintypes.HWND
     u32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
     u32.EnumWindows.restype = wintypes.BOOL
     u32.GetSystemMetrics.argtypes = [ctypes.c_int]
@@ -355,6 +452,39 @@ def _setup_win32():
     u32.SetCursor.restype = wintypes.HANDLE
     u32.DrawTextW.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.RECT), wintypes.UINT]
     u32.DrawTextW.restype = ctypes.c_int
+    u32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    u32.LoadImageW.restype = wintypes.HANDLE
+    u32.DestroyIcon.argtypes = [wintypes.HANDLE]
+    u32.DestroyIcon.restype = wintypes.BOOL
+    u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u32.SendMessageW.restype = LRESULT
+    u32.CreatePopupMenu.argtypes = []
+    u32.CreatePopupMenu.restype = wintypes.HMENU
+    u32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+    u32.AppendMenuW.restype = wintypes.BOOL
+    u32.SetMenuDefaultItem.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+    u32.SetMenuDefaultItem.restype = wintypes.BOOL
+    u32.TrackPopupMenu.argtypes = [
+        wintypes.HMENU,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        ctypes.c_void_p,
+    ]
+    u32.TrackPopupMenu.restype = wintypes.BOOL
+    u32.DestroyMenu.argtypes = [wintypes.HMENU]
+    u32.DestroyMenu.restype = wintypes.BOOL
+    u32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    u32.RegisterWindowMessageW.restype = wintypes.UINT
 
     if hasattr(u32, "SetProcessDpiAwarenessContext"):
         u32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
@@ -429,6 +559,234 @@ def _setup_win32():
 
 
 USER32, GDI32, KERNEL32, DWMAPI = _setup_win32()
+
+
+def _setup_shell32():
+    if sys.platform != "win32":
+        return None
+    try:
+        s32 = ctypes.WinDLL("shell32", use_last_error=True)
+    except OSError:
+        return None
+    s32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+    s32.Shell_NotifyIconW.restype = wintypes.BOOL
+    if hasattr(s32, "SetCurrentProcessExplicitAppUserModelID"):
+        s32.SetCurrentProcessExplicitAppUserModelID.argtypes = [wintypes.LPCWSTR]
+        s32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+    return s32
+
+
+SHELL32 = _setup_shell32()
+
+
+def set_app_user_model_id(app_id: str = "ZeroNoise.Desktop.App") -> bool:
+    if SHELL32 is None or not hasattr(SHELL32, "SetCurrentProcessExplicitAppUserModelID"):
+        return False
+    try:
+        return int(SHELL32.SetCurrentProcessExplicitAppUserModelID(str(app_id))) == 0
+    except Exception:
+        return False
+
+
+def load_icon_from_file(icon_path: Path, *, size: int = 32) -> int:
+    if USER32 is None:
+        return 0
+    p = Path(icon_path)
+    if not p.is_file():
+        return 0
+    try:
+        return int(
+            USER32.LoadImageW(
+                None,
+                str(p),
+                IMAGE_ICON,
+                int(size),
+                int(size),
+                LR_LOADFROMFILE,
+            )
+            or 0
+        )
+    except Exception:
+        return 0
+
+
+def destroy_icon(hicon: int) -> None:
+    if USER32 is not None and hicon:
+        try:
+            USER32.DestroyIcon(wintypes.HANDLE(hicon))
+        except Exception:
+            pass
+
+
+def set_window_icon(hwnd: int, icon_path: Path) -> bool:
+    """Applies small (16px) and big (32px) HICONs from an .ico file to a top-level HWND."""
+    if USER32 is None or not hwnd:
+        return False
+    h_small = load_icon_from_file(icon_path, size=16)
+    h_big = load_icon_from_file(icon_path, size=32)
+    applied = False
+    if h_small:
+        USER32.SendMessageW(wintypes.HWND(hwnd), WM_SETICON, ICON_SMALL, h_small)
+        applied = True
+    if h_big:
+        USER32.SendMessageW(wintypes.HWND(hwnd), WM_SETICON, ICON_BIG, h_big)
+        applied = True
+    return applied
+
+
+def show_popup_menu(hwnd: int, items: list[dict[str, Any]]) -> int:
+    """Displays a native Win32 context menu at cursor position and returns chosen item ID (0 if cancelled)."""
+    if USER32 is None or not hwnd or not items:
+        return 0
+    hmenu = USER32.CreatePopupMenu()
+    if not hmenu:
+        return 0
+    try:
+        for item in items:
+            if item.get("separator"):
+                USER32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+                continue
+            item_id = int(item.get("id") or 0)
+            label = str(item.get("label") or "")
+            flags = MF_STRING | (MF_CHECKED if item.get("checked") else 0)
+            USER32.AppendMenuW(hmenu, flags, item_id, label)
+            if item.get("default") and item_id > 0:
+                USER32.SetMenuDefaultItem(hmenu, item_id, 0)
+        pt = POINT()
+        USER32.GetCursorPos(ctypes.byref(pt))
+        USER32.SetForegroundWindow(wintypes.HWND(hwnd))
+        cmd = int(
+            USER32.TrackPopupMenu(
+                hmenu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                int(pt.x),
+                int(pt.y),
+                0,
+                wintypes.HWND(hwnd),
+                None,
+            )
+            or 0
+        )
+        USER32.PostMessageW(wintypes.HWND(hwnd), WM_NULL, 0, 0)
+        return cmd
+    finally:
+        USER32.DestroyMenu(hmenu)
+
+
+class ShellTrayIcon:
+    """Pure-ctypes Windows System Tray icon (Shell_NotifyIconW) with tooltip, balloon tips, and atomic removal."""
+
+    def __init__(
+        self,
+        *,
+        hwnd: int,
+        callback_msg: int,
+        icon_path: Path,
+        tooltip: str = "ZeroNoise",
+        uid: int = 1,
+    ) -> None:
+        self.hwnd = int(hwnd)
+        self.callback_msg = int(callback_msg)
+        self.icon_path = Path(icon_path)
+        self.tooltip = str(tooltip or "ZeroNoise")[:127]
+        self.uid = int(uid)
+        self._hicon: int = 0
+        self._added: bool = False
+
+    def _ensure_icon(self) -> int:
+        if not self._hicon:
+            self._hicon = load_icon_from_file(self.icon_path, size=32) or load_icon_from_file(self.icon_path, size=16)
+        return self._hicon
+
+    def _base_nid(self, flags: int) -> NOTIFYICONDATAW:
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = wintypes.HWND(self.hwnd)
+        nid.uID = self.uid
+        nid.uFlags = flags
+        nid.uCallbackMessage = self.callback_msg
+        hicon = self._ensure_icon()
+        if hicon:
+            nid.hIcon = wintypes.HANDLE(hicon)
+        nid.szTip = self.tooltip[:127]
+        return nid
+
+    def add(self) -> bool:
+        if SHELL32 is None or not self.hwnd:
+            return False
+        flags = NIF_MESSAGE | NIF_TIP | (NIF_ICON if self._ensure_icon() else 0)
+        nid = self._base_nid(flags)
+        ok = bool(SHELL32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
+        self._added = ok
+        return ok
+
+    def update_tip(self, tooltip: str) -> bool:
+        self.tooltip = str(tooltip or "ZeroNoise")[:127]
+        if SHELL32 is None or not self.hwnd or not self._added:
+            return False
+        nid = self._base_nid(NIF_TIP)
+        return bool(SHELL32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
+
+    def show_balloon(self, title: str, text: str) -> bool:
+        if SHELL32 is None or not self.hwnd or not self._added:
+            return False
+        nid = self._base_nid(NIF_INFO)
+        nid.szInfoTitle = str(title or "ZeroNoise")[:63]
+        nid.szInfo = str(text or "")[:255]
+        nid.dwInfoFlags = NIIF_INFO
+        nid.uTimeoutOrVersion = 4000
+        return bool(SHELL32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
+
+    def remove(self) -> None:
+        if SHELL32 is not None and self.hwnd and self._added:
+            try:
+                nid = NOTIFYICONDATAW()
+                nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+                nid.hWnd = wintypes.HWND(self.hwnd)
+                nid.uID = self.uid
+                SHELL32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+            except Exception:
+                pass
+        self._added = False
+        if self._hicon:
+            destroy_icon(self._hicon)
+            self._hicon = 0
+
+
+def find_all_windows_by_title_substring(
+    needle: str,
+    *,
+    exclude_pid: int | None = None,
+    include_minimized: bool = True,
+    process_name: str | None = None,
+) -> list[int]:
+    if USER32 is None or not needle:
+        return []
+    target = needle.lower()
+    want_proc = (process_name or "").strip().lower()
+    found: list[int] = []
+
+    def _cb(hwnd_raw, _lp) -> bool:
+        hwnd = int(hwnd_raw or 0)
+        if not hwnd or not USER32.IsWindowVisible(wintypes.HWND(hwnd)):
+            return True
+        if not include_minimized and USER32.IsIconic(wintypes.HWND(hwnd)):
+            return True
+        pid = wintypes.DWORD(0)
+        USER32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        pid_int = int(pid.value)
+        if exclude_pid is not None and pid_int == exclude_pid:
+            return True
+        if want_proc and get_process_name_for_pid(pid_int).lower() != want_proc:
+            return True
+        title = get_window_title(hwnd)
+        if title and target in title.lower():
+            found.append(hwnd)
+        return True
+
+    cb = WNDENUMPROC(_cb)
+    USER32.EnumWindows(cb, 0)
+    return found
 
 
 def enable_per_monitor_dpi_v2() -> bool:
@@ -719,6 +1077,21 @@ def get_window_rect(hwnd: int) -> BBox | None:
     if USER32 is None or not hwnd:
         return None
     rc = wintypes.RECT()
+    # Prefer DWMWA_EXTENDED_FRAME_BOUNDS so invisible Windows 11 drop-shadow borders don't skew coordinates.
+    if DWMAPI is not None:
+        hr = DWMAPI.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            ctypes.byref(rc),
+            ctypes.sizeof(rc),
+        )
+        if hr == 0 and (rc.right - rc.left) > 0 and (rc.bottom - rc.top) > 0:
+            return BBox(
+                x=int(rc.left),
+                y=int(rc.top),
+                w=max(0, int(rc.right - rc.left)),
+                h=max(0, int(rc.bottom - rc.top)),
+            )
     if not USER32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rc)):
         return None
     return BBox(x=int(rc.left), y=int(rc.top), w=max(0, int(rc.right - rc.left)), h=max(0, int(rc.bottom - rc.top)))
@@ -728,7 +1101,45 @@ def is_window_visible_and_not_minimized(hwnd: int) -> bool:
     if USER32 is None or not hwnd:
         return False
     h = wintypes.HWND(hwnd)
-    return bool(USER32.IsWindowVisible(h)) and not bool(USER32.IsIconic(h))
+    if not bool(USER32.IsWindowVisible(h)) or bool(USER32.IsIconic(h)):
+        return False
+    return not is_window_cloaked(hwnd)
+
+
+def is_window_alive(hwnd: int) -> bool:
+    if USER32 is None or not hwnd:
+        return False
+    return bool(USER32.IsWindow(wintypes.HWND(hwnd)))
+
+
+def is_transient_owned_popup(fg_hwnd: int, target_hwnd: int) -> bool:
+    """Returns True when fg_hwnd is a captionless popup/dropdown/tooltip owned by target_hwnd."""
+    if USER32 is None or fg_hwnd <= 0 or target_hwnd <= 0 or fg_hwnd == target_hwnd:
+        return False
+    fg_h = wintypes.HWND(fg_hwnd)
+    owner = int(USER32.GetWindow(fg_h, GW_OWNER) or 0)
+    if owner != int(target_hwnd):
+        return False
+    style = int(USER32.GetWindowLongW(fg_h, GWL_STYLE))
+    return (style & WS_CAPTION) == 0
+
+
+def move_window_noactivate(hwnd: int, x: int, y: int, *, show: bool = True) -> bool:
+    """Fast 0-allocation topmost move for an already painted layered overlay HWND."""
+    if USER32 is None or not hwnd:
+        return False
+    flags = SWP_NOSIZE | SWP_NOACTIVATE | (SWP_SHOWWINDOW if show else 0)
+    return bool(
+        USER32.SetWindowPos(
+            wintypes.HWND(hwnd),
+            wintypes.HWND(HWND_TOPMOST),
+            int(x),
+            int(y),
+            0,
+            0,
+            flags,
+        )
+    )
 
 
 def get_foreground_hwnd() -> int:
@@ -817,16 +1228,13 @@ def make_premultiplied_panel_bgra(
     br, bg, bb = border_rgb
     ba = min(255, max(a, 220))
     bb_px = bytes(((bb * ba) // 255, (bg * ba) // 255, (br * ba) // 255, ba))
+    t = min(border_px, w // 2)
     full_border_row = bb_px * w
-    mid_row = (bb_px * min(border_px, w // 2)) + (fb * max(0, w - 2 * min(border_px, w // 2))) + (bb_px * min(border_px, w // 2))
-
-    rows: list[bytes] = []
-    for y in range(h):
-        if y < border_px or y >= h - border_px:
-            rows.append(full_border_row)
-        else:
-            rows.append(mid_row)
-    return b"".join(rows)
+    mid_row = (bb_px * t) + (fb * max(0, w - 2 * t)) + (bb_px * t)
+    top_h = min(border_px, h)
+    bot_h = min(border_px, max(0, h - top_h))
+    mid_h = max(0, h - top_h - bot_h)
+    return (full_border_row * top_h) + (mid_row * mid_h) + (full_border_row * bot_h)
 
 
 def _rasterize_text_alpha(w: int, h: int, text: str, *, font_px: int = 14, pad_x: int = 10, center: bool = False) -> bytes | None:
@@ -966,8 +1374,8 @@ def make_frosted_glass_mask_bgra(
     darkness: float = 0.75,
 ) -> bytes:
     """Creates a translucent or darkened frosted glass mask with adjustable darkness (up to 10x)."""
-    w = max(20, int(w))
-    h = max(18, int(h))
+    w = max(16, int(w))
+    h = max(12, int(h))
     a = max(0, min(255, int(alpha)))
     if a == 0:
         return b"\x00" * (w * h * 4)
@@ -1203,8 +1611,8 @@ def render_photo_mask_bgra(
     label: str = "",
 ) -> bytes:
     """Renders an aspect-fill cropped photo mask in premultiplied BGRA with up to 10x darkening."""
-    w = max(20, int(w))
-    h = max(18, int(h))
+    w = max(16, int(w))
+    h = max(12, int(h))
     a = max(0, min(255, int(alpha)))
     if a == 0:
         return b"\x00" * (w * h * 4)
@@ -1339,28 +1747,74 @@ def encode_bgra_to_png(w: int, h: int, bgra_bytes: bytes) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
-def register_window_class(class_name: str, wnd_proc: WNDPROC) -> int:
+_CLASS_LOCK = threading.Lock()
+_CLASS_TRAMPOLINES: dict[str, WNDPROC] = {}
+_CLASS_HANDLERS: dict[str, Callable[[int, int, int, int], int]] = {}
+_CLASS_ATOMS: dict[str, int] = {}
+
+
+def register_window_class(class_name: str, wnd_proc: Any) -> int:
+    """Registers a Win32 window class once with a permanent trampoline so recycled instances never UAF WNDPROC."""
     if USER32 is None or KERNEL32 is None:
         return 0
-    hinst = KERNEL32.GetModuleHandleW(None)
-    wc = WNDCLASSEXW()
-    wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
-    wc.lpfnWndProc = wnd_proc
-    wc.hInstance = hinst
-    wc.lpszClassName = class_name
-    atom = USER32.RegisterClassExW(ctypes.byref(wc))
-    return int(atom)
+    with _CLASS_LOCK:
+        _CLASS_HANDLERS[class_name] = wnd_proc
+        existing_atom = _CLASS_ATOMS.get(class_name)
+        if existing_atom:
+            return existing_atom
+
+        def _trampoline(hwnd: int, msg: int, wp: int, lp: int) -> int:
+            handler = _CLASS_HANDLERS.get(class_name)
+            if handler is not None:
+                try:
+                    return int(handler(hwnd, msg, wp, lp))
+                except Exception:
+                    pass
+            return int(USER32.DefWindowProcW(hwnd, msg, wp, lp))
+
+        trampoline_ref = WNDPROC(_trampoline)
+        hinst = KERNEL32.GetModuleHandleW(None)
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = trampoline_ref
+        wc.hInstance = hinst
+        wc.lpszClassName = class_name
+        atom = int(USER32.RegisterClassExW(ctypes.byref(wc)) or 0)
+        # Always pin the trampoline permanently once passed to Win32 (even on ERROR_CLASS_ALREADY_EXISTS).
+        _CLASS_TRAMPOLINES[class_name] = trampoline_ref
+        if atom:
+            _CLASS_ATOMS[class_name] = atom
+        return atom
 
 
 class WinEventWatcher:
-    """Runs SetWinEventHook on a dedicated Win32 message thread without polling."""
+    """Runs SetWinEventHook (+ optional lightweight WH_MOUSE_LL scroll/click wake) on one Win32 message thread."""
 
-    def __init__(self, callback: Callable[[int, int], None]) -> None:
+    def __init__(
+        self,
+        callback: Callable[..., None],
+        *,
+        on_scroll_or_click: Callable[[int], None] | None = None,
+    ) -> None:
         self._callback = callback
+        try:
+            sig = inspect.signature(callback)
+            pos_count = sum(
+                1
+                for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+            self._pass_obj_ids = has_varargs or pos_count >= 4
+        except Exception:
+            self._pass_obj_ids = False
+        self._on_scroll_or_click = on_scroll_or_click
         self._thread: threading.Thread | None = None
         self._thread_id: int = 0
         self._hooks: list[int] = []
+        self._mouse_hook: int = 0
         self._proc_ref: WINEVENTPROC | None = None
+        self._mouse_proc_ref: HOOKPROC | None = None
         self._ready = threading.Event()
 
     def start(self) -> None:
@@ -1375,9 +1829,16 @@ class WinEventWatcher:
         assert USER32 is not None and KERNEL32 is not None
         self._thread_id = int(ctypes.windll.kernel32.GetCurrentThreadId())
 
-        def _handler(_hook, event, hwnd, _id_obj, _id_child, _ev_thread, _ev_ms) -> None:
+        def _handler(_hook, event, hwnd, id_obj, id_child, _ev_thread, _ev_ms) -> None:
+            ev_i = int(event)
+            obj_i = int(id_obj)
+            if ev_i == EVENT_OBJECT_LOCATIONCHANGE and obj_i in (OBJID_CURSOR, OBJID_CARET):
+                return
             try:
-                self._callback(int(event), int(hwnd or 0))
+                if self._pass_obj_ids:
+                    self._callback(ev_i, int(hwnd or 0), obj_i, int(id_child))
+                else:
+                    self._callback(ev_i, int(hwnd or 0))
             except Exception:
                 pass
 
@@ -1385,11 +1846,27 @@ class WinEventWatcher:
         flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
         for ev_min, ev_max in (
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_NAMECHANGE),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_VALUECHANGE),
         ):
             hk = USER32.SetWinEventHook(ev_min, ev_max, None, self._proc_ref, 0, 0, flags)
             if hk:
                 self._hooks.append(int(hk))
+
+        if self._on_scroll_or_click is not None:
+            cb_input = self._on_scroll_or_click
+
+            def _mouse_proc(n_code: int, wp: int, lp: int) -> int:
+                if n_code >= 0 and wp in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_LBUTTONUP):
+                    try:
+                        cb_input(int(wp))
+                    except Exception:
+                        pass
+                return int(USER32.CallNextHookEx(None, n_code, wp, lp))
+
+            self._mouse_proc_ref = HOOKPROC(_mouse_proc)
+            mhk = USER32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_proc_ref, None, 0)
+            if mhk:
+                self._mouse_hook = int(mhk)
 
         self._ready.set()
         msg = MSG()
@@ -1397,6 +1874,9 @@ class WinEventWatcher:
             USER32.TranslateMessage(ctypes.byref(msg))
             USER32.DispatchMessageW(ctypes.byref(msg))
 
+        if self._mouse_hook:
+            USER32.UnhookWindowsHookEx(wintypes.HANDLE(self._mouse_hook))
+            self._mouse_hook = 0
         for hk in self._hooks:
             USER32.UnhookWinEvent(wintypes.HANDLE(hk))
         self._hooks.clear()

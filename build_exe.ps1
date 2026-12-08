@@ -1,4 +1,8 @@
-﻿$ErrorActionPreference = "Stop"
+﻿param(
+    [string]$OutDir = "dist"
+)
+
+$ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
 $py = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
@@ -11,17 +15,34 @@ if (-not (Test-Path $pyi)) {
     throw "Не найден PyInstaller (.venv\Scripts\pyinstaller.exe). Выполните: uv pip install --python .venv\Scripts\python.exe pyinstaller"
 }
 
-if (-not (Test-Path "assets\zeronoise.ico")) {
-    Write-Host "Генерация иконки assets\zeronoise.ico..." -ForegroundColor Cyan
+$needIcon = (-not (Test-Path "assets\zeronoise.ico")) -or (-not (Test-Path "assets\zeronoise.png"))
+if (-not $needIcon -and (Test-Path "scripts\generate_icon.py")) {
+    $genTime = (Get-Item "scripts\generate_icon.py").LastWriteTimeUtc
+    $icoTime = (Get-Item "assets\zeronoise.ico").LastWriteTimeUtc
+    if ($genTime -gt $icoTime) { $needIcon = $true }
+}
+if ($needIcon) {
+    Write-Host "Генерация иконок assets\zeronoise.ico и assets\zeronoise.png..." -ForegroundColor Cyan
     & $py scripts\generate_icon.py
 }
 
-if (Test-Path "dist\ZeroNoise") {
-    Remove-Item "dist\ZeroNoise" -Recurse -Force -ErrorAction SilentlyContinue
+$distRoot = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $PSScriptRoot $OutDir }
+if (-not (Test-Path $distRoot)) {
+    New-Item -ItemType Directory -Path $distRoot -Force | Out-Null
+}
+$oldAppDir = Join-Path $distRoot "ZeroNoise"
+if (Test-Path $oldAppDir) {
+    Remove-Item $oldAppDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== Сборка единого ZeroNoise.exe (--onefile, VPN-parallel) ===" -ForegroundColor Cyan
-& $pyi --noconfirm --clean zeronoise.spec
+Write-Host "=== Сборка единого ZeroNoise.exe (--onefile, VPN-parallel) в $distRoot ===" -ForegroundColor Cyan
+$pyiArgs = @("--noconfirm", "--clean", "--distpath", $distRoot)
+if ($OutDir -ne "dist") {
+    $workRoot = Join-Path $PSScriptRoot "build_staging"
+    $pyiArgs += @("--workpath", $workRoot)
+}
+$pyiArgs += "zeronoise.spec"
+& $pyi @pyiArgs
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller завершился с кодом $LASTEXITCODE"
 }
@@ -29,13 +50,13 @@ if ($LASTEXITCODE -ne 0) {
 $version = (& $py -c "import zeronoise; print(zeronoise.__version__)").Trim()
 if (-not $version) { $version = "0.3.0" }
 
-$exePath = Join-Path $PSScriptRoot "dist\ZeroNoise.exe"
+$exePath = Join-Path $distRoot "ZeroNoise.exe"
 if (-not (Test-Path $exePath)) {
     throw "Не собран $exePath"
 }
 
 Write-Host "=== Self-test собранного ZeroNoise.exe (v$version) ===" -ForegroundColor Cyan
-$selfOut = Join-Path $PSScriptRoot "dist\self_test.json"
+$selfOut = Join-Path $distRoot "self_test.json"
 if (Test-Path $selfOut) { Remove-Item $selfOut -Force }
 $p = Start-Process -FilePath $exePath -ArgumentList "--self-test", "--self-test-out", $selfOut -Wait -PassThru
 if ($p.ExitCode -ne 0) {
@@ -43,10 +64,10 @@ if ($p.ExitCode -ne 0) {
 }
 Get-Content $selfOut
 
-$distExe = Join-Path $PSScriptRoot "dist\ZeroNoise-v$version-win64.exe"
+$distExe = Join-Path $distRoot "ZeroNoise-v$version-win64.exe"
 Copy-Item -Path $exePath -Destination $distExe -Force
 
-$zipPath = Join-Path $PSScriptRoot "dist\ZeroNoise-v$version-win64.zip"
+$zipPath = Join-Path $distRoot "ZeroNoise-v$version-win64.zip"
 if (Test-Path $zipPath) {
     Remove-Item $zipPath -Force
 }

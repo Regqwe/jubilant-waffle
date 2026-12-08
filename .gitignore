@@ -6,7 +6,9 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 dist/
+dist_release/
 build/
+build_staging/
 *.dpapi
 *.db
 *.db-wal

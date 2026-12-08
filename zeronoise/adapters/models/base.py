@@ -245,7 +245,7 @@ class BaseModel(ABC):
 
                 if resp.status_code >= 400:
                     raise ProviderError(
-                        f"HTTP {resp.status_code}: {resp.text[:200]}",
+                        f"HTTP {resp.status_code}: {resp.text[:360]}",
                         status_code=resp.status_code,
                     )
                 try:
@@ -284,6 +284,8 @@ class BaseEmbeddingModel(BaseModel, ABC):
     """Capability subclass for dense vector embeddings."""
 
     model_kind: ModelKind = "embedding"
+    is_local: bool = False
+    default_dim: int = 0
 
     @abstractmethod
     async def embed_batch(

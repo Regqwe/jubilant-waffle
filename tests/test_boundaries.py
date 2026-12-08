@@ -20,6 +20,7 @@ from zeronoise.config import (
     NetworkConfig,
     PolicyConfig,
     SemanticThresholds,
+    TimerConfig,
     WindowsConfig,
     load_defaults,
 )
@@ -98,6 +99,8 @@ def test_model_adapters_are_isolated_from_each_other() -> None:
     openai_py = ROOT / "adapters" / "models" / "openai_compat.py"
     ocr_py = ROOT / "adapters" / "models" / "ocr.py"
     decision_py = ROOT / "adapters" / "models" / "decision.py"
+    local_emb_py = ROOT / "adapters" / "models" / "local_embed.py"
+    explore_py = ROOT / "core" / "application" / "explore_agent.py"
 
     for line, mod in _imports_in(google_py):
         if "openai_compat" in mod:
@@ -105,18 +108,19 @@ def test_model_adapters_are_isolated_from_each_other() -> None:
     for line, mod in _imports_in(openai_py):
         if "adapters.models.google" in mod:
             violations.append(f"openai_compat.py:{line} imports {mod}")
-    for mod_py in (ocr_py, decision_py):
+    for mod_py in (ocr_py, decision_py, local_emb_py):
         for line, mod in _imports_in(mod_py):
             if "adapters.models.google" in mod or "openai_compat" in mod:
                 violations.append(f"{mod_py.name}:{line} imports concrete provider {mod}")
     assert violations == []
 
-    # All prompts must live in config/prompts.yaml, never hardcoded in stages/decision/ocr
+    # All prompts must live in config/prompts.yaml, never hardcoded in stages/decision/ocr/explore
     assert (CONFIG_DIR / "prompts.yaml").exists()
-    for py_path in (ROOT / "core" / "application" / "stages.py", decision_py, ocr_py):
+    for py_path in (ROOT / "core" / "application" / "stages.py", decision_py, ocr_py, explore_py):
         txt = py_path.read_text(encoding="utf-8")
         assert "Ты строгий и быстрый классификатор" not in txt
         assert "Ты точный OCR-экстрактор" not in txt
+        assert "Ты инженерный ассистент режима" not in txt
 
 
 def test_no_legacy_or_removed_ai_artifacts() -> None:
@@ -159,6 +163,7 @@ def test_python_schemas_have_no_hardcoded_business_defaults() -> None:
         WindowsConfig,
         ModelPricing,
         BudgetConfig,
+        TimerConfig,
     ):
         with pytest.raises(ValidationError):
             schema_cls()  # type: ignore[call-arg]
@@ -169,7 +174,7 @@ def test_unified_config_manager_defaults_validation_and_persistence(tmp_path: Pa
     assert cfg.policy.mode == "focus"
     assert cfg.policy.active_engine == "google"
     assert "google" in cfg.policy.engines
-    assert cfg.policy.engines["google"].text_model == "gemini-2.5-flash-lite"
+    assert cfg.policy.engines["google"].text_model == "gemini-3.5-flash-lite"
     assert cfg.policy.engines["google"].embed_model == "gemini-embedding-001"
     assert cfg.policy.blocked_categories == []
     assert cfg.policy.allowed_topics == []
@@ -177,8 +182,16 @@ def test_unified_config_manager_defaults_validation_and_persistence(tmp_path: Pa
     assert cfg.policy.domains.hard_block_domains == []
     assert cfg.policy.domains.blocked_domains == []
     assert cfg.policy.domains.allowed_domains == []
+    assert cfg.policy.domains.allowed_url_patterns == []
+    assert cfg.policy.domains.allowed_apps == []
+    assert cfg.timer.focus_minutes == 25
+    assert cfg.timer.break_minutes == 5
+    assert cfg.agent.pet_widget_mode == "pet"
     assert cfg.policy.domains.blocked_url_patterns == []
     assert cfg.policy.domains.blocked_keywords == []
+    assert cfg.policy.domains.blocked_apps == []
+    assert cfg.policy.domains.blocked_title_regexes == []
+    assert cfg.policy.domains.blocked_channels == []
     assert cfg.network.mode == "system_proxy"
     assert "chrome.exe" in cfg.network.target_browser_processes
     for required_bypass in ("accounts.google.com", "online.sberbank.ru", "localhost", "github.com"):

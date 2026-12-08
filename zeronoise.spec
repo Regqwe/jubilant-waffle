@@ -1,8 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller --onefile spec building lightweight standalone dist/ZeroNoise.exe (core + Windows UIA/DWM shell)."""
+"""PyInstaller --onefile spec building complete standalone dist/ZeroNoise.exe (core + Windows UIA/DWM + mitmproxy + local ONNX)."""
 
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_dynamic_libs,
+    collect_submodules,
+)
 
 ROOT = Path(SPECPATH).resolve()
 ICON_PATH = str(ROOT / "assets" / "zeronoise.ico")
@@ -13,31 +17,39 @@ datas = [
     (str(ROOT / "zeronoise" / "adapters" / "http" / "shell"), "zeronoise/adapters/http/shell"),
     (str(ROOT / "zeronoise" / "adapters" / "network" / "assets"), "zeronoise/adapters/network/assets"),
     (str(ROOT / "assets" / "zeronoise.ico"), "assets"),
+    (str(ROOT / "assets" / "zeronoise.png"), "assets"),
+    *collect_data_files("mitmproxy"),
+    *collect_data_files("mitmproxy_windows"),
+    *collect_data_files("publicsuffix2"),
+    *collect_data_files("certifi"),
 ]
 
-binaries = []
+binaries = [
+    *collect_dynamic_libs("mitmproxy_rs"),
+    *collect_dynamic_libs("mitmproxy_windows"),
+    *collect_dynamic_libs("onnxruntime"),
+    *collect_dynamic_libs("tokenizers"),
+    *collect_dynamic_libs("cryptography"),
+]
 
 hiddenimports = [
     *collect_submodules("zeronoise"),
     *collect_submodules("uvicorn"),
     *collect_submodules("websockets"),
+    *collect_submodules("mitmproxy"),
+    *collect_submodules("mitmproxy_rs"),
+    *collect_submodules("mitmproxy_windows"),
+    *collect_submodules("onnxruntime"),
+    *collect_submodules("tokenizers"),
     "pydantic_settings",
     "httpx",
+    "numpy",
 ]
 
 excludes = [
     "tkinter",
-    "mitmproxy",
-    "mitmproxy_rs",
-    "mitmproxy_windows",
-    "aioquic",
-    "cryptography",
-    "tornado",
-    "urwid",
-    "ldap3",
-    "pygments",
-    "publicsuffix2",
-    "kaitaistruct",
+    "huggingface_hub",
+    "pytest",
 ]
 
 a = Analysis(

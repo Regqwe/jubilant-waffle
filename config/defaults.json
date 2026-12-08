@@ -24,15 +24,20 @@
       "hard_block_domains": [],
       "blocked_domains": [],
       "allowed_domains": [],
+      "allowed_url_patterns": [],
+      "allowed_apps": [],
       "blocked_url_patterns": [],
-      "blocked_keywords": []
+      "blocked_keywords": [],
+      "blocked_apps": [],
+      "blocked_title_regexes": [],
+      "blocked_channels": []
     },
     "engines": {
       "google": {
         "provider": "google",
-        "decision_model": "gemini-2.5-flash-lite",
-        "text_model": "gemini-2.5-flash-lite",
-        "vision_model": "gemini-2.5-flash-lite",
+        "decision_model": "gemini-3.5-flash-lite",
+        "text_model": "gemini-3.5-flash-lite",
+        "vision_model": "gemini-3.5-flash-lite",
         "embed_model": "gemini-embedding-001",
         "embed_dim": 256,
         "thinking_level": "MINIMAL",
@@ -67,8 +72,7 @@
       "browser.exe",
       "arc.exe",
       "waterfox.exe",
-      "librewolf.exe",
-      "msedgewebview2.exe"
+      "librewolf.exe"
     ],
     "sni_bypass_hosts": [
       "localhost",
@@ -97,7 +101,18 @@
       "github.com",
       "api.github.com",
       "pypi.org",
-      "files.pythonhosted.org"
+      "files.pythonhosted.org",
+      "browsec.com",
+      "postls.com",
+      "prx.network",
+      "sotaconnect.com",
+      "sotavpn.com",
+      "dns.google",
+      "cloudflare-dns.com",
+      "dns.yandex.net",
+      "mozilla.cloudflare-dns.com",
+      "doh.opendns.com",
+      "one.one.one.one"
     ],
     "inject_skip_hosts": [
       "localhost",
@@ -121,12 +136,23 @@
     "shell_theme": "newyear_glass",
     "pet_visible": true,
     "pet_dock_y_ratio": 0.84,
-    "pet_collapsed": false
+    "pet_collapsed": false,
+    "pet_widget_mode": "pet"
+  },
+  "timer": {
+    "focus_minutes": 25,
+    "break_minutes": 5,
+    "auto_start_break": true,
+    "auto_start_focus": true,
+    "pause_filtering_on_break": true
   },
   "windows": {
     "uia_allowed_processes": [
       "Telegram.exe",
       "Discord.exe",
+      "WhatsApp.exe",
+      "slack.exe",
+      "ms-teams.exe",
       "steam.exe",
       "steamwebhelper.exe"
     ],
@@ -249,6 +275,36 @@
         "input": 0.30,
         "output": 2.50,
         "thinking": 2.50
+      },
+      "gemini-3.5-flash": {
+        "input": 0.50,
+        "output": 3.00,
+        "thinking": 3.00
+      },
+      "gemini-3.1-flash-lite": {
+        "input": 0.25,
+        "output": 1.50,
+        "thinking": 1.50
+      },
+      "gemini-flash-lite-latest": {
+        "input": 0.30,
+        "output": 2.50,
+        "thinking": 2.50
+      },
+      "gemini-flash-latest": {
+        "input": 0.50,
+        "output": 3.00,
+        "thinking": 3.00
+      },
+      "gemini-3.1-flash-lite-preview": {
+        "input": 0.25,
+        "output": 1.50,
+        "thinking": 1.50
+      },
+      "gemini-3-flash-preview": {
+        "input": 0.50,
+        "output": 3.00,
+        "thinking": 3.00
       },
       "gemini-2.5-flash-lite": {
         "input": 0.10,
